@@ -12,9 +12,12 @@
 //!
 //! Coordinates: y up, x = up x forward, z forward. The body origin is the centre of mass.
 
+pub mod body;
 pub mod boost;
+pub mod car;
 pub mod crash;
 pub mod drift;
+pub mod suspension;
 
 use boost::{BoostContext, BoostParams, BoostState};
 use drift::{DriftContext, DriftControls, DriftParams, DriftState, Motion, MPS_TO_MPH};
