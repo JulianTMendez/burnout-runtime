@@ -2,3 +2,6 @@
 name = "bp_vehicle"
 version.workspace = true
 edition.workspace = true
+
+[dependencies]
+attrib_sys.workspace = true

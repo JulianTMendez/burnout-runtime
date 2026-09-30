@@ -23,12 +23,17 @@ path = "src/bin/bp_model.rs"
 name = "bp-col"
 path = "src/bin/bp_col.rs"
 
+[[bin]]
+name = "bp-veh"
+path = "src/bin/bp_veh.rs"
+
 [dependencies]
 platform.workspace = true
 bundle.workspace = true
 bp_texture.workspace = true
 bp_model.workspace = true
 collision_bp.workspace = true
+bp_vehicle.workspace = true
 png.workspace = true
 clap.workspace = true
 anyhow.workspace = true

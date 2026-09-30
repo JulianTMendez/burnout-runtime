@@ -89,6 +89,15 @@ struct Cli {
     /// Write a per-step CSV trace of the simulated vehicle here (runs --sim-steps, default 600)
     #[arg(long)]
     dump_vehicle: Option<PathBuf>,
+    /// Constant throttle for --dump-vehicle / --screenshot simulations (0..1)
+    #[arg(long, default_value_t = 0.0)]
+    auto_throttle: f32,
+    /// Constant steering for --dump-vehicle / --screenshot simulations (-1 left .. 1 right)
+    #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+    auto_steer: f32,
+    /// Constant brake for --dump-vehicle / --screenshot simulations (0..1)
+    #[arg(long, default_value_t = 0.0)]
+    auto_brake: f32,
     /// Keep the pure-white proxy meshes (hidden by default)
     #[arg(long)]
     show_white: bool,
@@ -173,6 +182,14 @@ fn wheel_parts(inst: &Install, vehicle: &str) -> Result<Vec<Placed>> {
         .collect())
 }
 
+/// The vehicle's handling data from its attribute vault (`VEH_<id>_AT.BIN`, resource type 0x1C).
+fn load_handling(inst: &Install, vehicle: &str) -> Result<bp_vehicle::Handling> {
+    let id = vehicle.strip_prefix("VEH_").and_then(|v| v.strip_suffix("_GR.BIN")).context("unexpected vehicle file name")?;
+    let file = inst.file_index(&format!("VEHICLES/VEH_{id}_AT.BIN")).context("attribute file missing")?;
+    let vault = *inst.ids_of_type(file, 0x1c)?.first().context("no attribute vault")?;
+    bp_vehicle::parse_handling(&inst.load(vault, Some(file))?.main).context("incomplete handling set")
+}
+
 /// A vehicle simulated on the collision world.
 struct DropCar {
     body: Vec<Placed>,
@@ -198,9 +215,10 @@ impl DropCar {
             if trace.len() < 200_000 {
                 let (p, q, v, w) = (sim.pos, sim.rot, sim.lin_vel, sim.ang_vel);
                 trace.push(format!(
-                    "{},{:.5},{:.5},{:.5},{:.6},{:.6},{:.6},{:.6},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{:.4},{:.4},{:.4},{:.4}",
+                    "{},{:.5},{:.5},{:.5},{:.6},{:.6},{:.6},{:.6},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{:.4},{:.4},{:.4},{:.4},{:.4},{},{:.1},{:.4}",
                     sim.steps, p.x, p.y, p.z, q.x, q.y, q.z, q.w, v.x, v.y, v.z, w.x, w.y, w.z,
-                    sim.state[0].compression, sim.state[1].compression, sim.state[2].compression, sim.state[3].compression
+                    sim.state[0].compression, sim.state[1].compression, sim.state[2].compression, sim.state[3].compression,
+                    sim.forward_speed(), sim.gear, sim.rpm, sim.steer_angle
                 ));
             }
         }
@@ -457,6 +475,7 @@ struct App {
     renderer: Option<Renderer>,
     scene: Option<Scene>,
     orbit: Orbit,
+    chase: bool,
     fly: Option<Fly>,
     keys: HashSet<KeyCode>,
     last_frame: Instant,
@@ -597,8 +616,15 @@ impl App {
         };
         let (inst, draws) = self.scene.as_ref().map_or((0, 0), |s| (s.last_instances, s.last_draws));
         let what = if self.cli.world { "world".to_string() } else { self.cli.vehicle.clone() };
+        let telemetry = self.drop.as_ref().map_or(String::new(), |c| {
+            let g = match c.sim.gear {
+                0 => "R".to_string(),
+                n => n.to_string(),
+            };
+            format!("  {:.0} km/h  gear {g}  {:.0} rpm  (WASD drive, Space handbrake, H chase cam)", c.sim.forward_speed() * 3.6, c.sim.rpm)
+        });
         format!(
-            "bp-viewer  {what}  LOD {}  [{m}]  {fps:.0} fps  {inst} mesh-instances / {draws} draws  {} models ({} evicted) {} textures  {:.0} MB  {}",
+            "bp-viewer  {what}{telemetry}  LOD {}  [{m}]  {fps:.0} fps  {inst} mesh-instances / {draws} draws  {} models ({} evicted) {} textures  {:.0} MB  {}",
             self.lod,
             self.streamer.loaded_models,
             self.streamer.evicted_models,
@@ -751,6 +777,7 @@ impl ApplicationHandler for App {
                         }
                         tracing::info!("collision colouring: {}", COLOUR_MODES[self.overlay.colour_mode]);
                     }
+                    Key::Character("h") => self.chase = !self.chase,
                     Key::Character("f") => {
                         self.fly = match self.fly.take() {
                             Some(_) => None,
@@ -789,9 +816,26 @@ impl ApplicationHandler for App {
                     }
                 }
                 if let Some(car) = &mut self.drop {
+                    if self.cli.screenshot.is_none() {
+                        let k = |c: KeyCode| self.keys.contains(&c);
+                        let axis = |neg: bool, pos: bool| pos as i32 as f32 - neg as i32 as f32;
+                        car.sim.inputs = vehicle_sim::Inputs {
+                            throttle: (k(KeyCode::KeyW) || k(KeyCode::ArrowUp)) as u32 as f32,
+                            brake: (k(KeyCode::KeyS) || k(KeyCode::ArrowDown)) as u32 as f32,
+                            steer: axis(k(KeyCode::KeyA) || k(KeyCode::ArrowLeft), k(KeyCode::KeyD) || k(KeyCode::ArrowRight)),
+                            handbrake: k(KeyCode::Space),
+                        };
+                    }
                     let n = car.clock.advance(Duration::from_secs_f32(dt));
                     car.step(n);
-                    self.orbit.center = car.sim.pos;
+                    self.orbit.center = car.sim.pos + Vec3::Y * 0.8;
+                    if self.chase && self.fly.is_none() {
+                        // Follow behind the car: camera direction (from car to eye) is opposite the heading.
+                        let fwd = car.sim.rot * Vec3::Z;
+                        let want = fwd.x.atan2(fwd.z).to_degrees() + 180.0;
+                        let diff = (want - self.orbit.yaw + 540.0).rem_euclid(360.0) - 180.0;
+                        self.orbit.yaw += diff * (3.0 * dt).min(1.0);
+                    }
                 }
                 if let Some(f) = &mut self.fly {
                     let fwd = dir_from(f.yaw, f.pitch);
@@ -987,9 +1031,49 @@ fn main() -> Result<()> {
         let (wheel_model, wheel_file, placements) = wheel_info(inst, &cli.vehicle)?;
         let wheels = placements
             .iter()
-            .map(|w| vehicle_sim::WheelDef { hub: Vec3::from(w.position), radius: w.scale[1] * 0.5 })
+            .enumerate()
+            .map(|(i, w)| vehicle_sim::WheelDef { hub: Vec3::from(w.position), radius: w.scale[1] * 0.5, steered: i < 2, driven: i >= 2 })
             .collect();
-        let mut sim = vehicle_sim::Sim::new(vehicle_sim::Params::placeholder(), wheels, Vec3::ZERO);
+        let handling = load_handling(inst, &cli.vehicle);
+        let params = match &handling {
+            Ok(h) => vehicle_sim::Params::for_mass(h.mass),
+            Err(e) => {
+                tracing::warn!("handling data unavailable ({e:#}); using placeholder mass");
+                vehicle_sim::Params::placeholder()
+            }
+        };
+        let mut sim = vehicle_sim::Sim::new(params, wheels, Vec3::ZERO);
+        if let Ok(h) = &handling {
+            let e = &h.engine;
+            sim.drivetrain = Some(vehicle_sim::Drivetrain {
+                engine: vehicle_sim::EngineParams {
+                    gear_ratios: e.gear_ratios,
+                    gear_up_rpm: e.gear_up_rpm,
+                    torque_scales: e.torque_scales,
+                    efficiency: e.transmission_efficiency,
+                    fall_off_rpm: e.torque_fall_off_rpm,
+                    max_torque: e.max_torque,
+                    max_rpm: e.max_rpm,
+                    low_end_torque_factor: e.low_end_torque_factor,
+                    differential: e.differential,
+                    idle_rpm: 1000.0,
+                },
+                // steering record (LIKELY): [2] speed for the reduced angle (mph assumed), [3] max angle deg, [5] reduced angle deg
+                steering: vehicle_sim::SteeringParams {
+                    max_angle: h.steering[3].to_radians(),
+                    min_angle: h.steering[5].to_radians(),
+                    speed_for_min: h.steering[2] * 0.44704,
+                    rate: 5.0,
+                },
+            });
+            tracing::info!(
+                "handling: mass {} kg, engine {} Nm / {} rpm, gears {:?}, diff {}, steer {:.0} deg -> {:.0} deg",
+                h.mass, e.max_torque, e.max_rpm, e.gear_ratios, e.differential, h.steering[3], h.steering[5]
+            );
+        }
+        if cli.screenshot.is_some() || cli.dump_vehicle.is_some() {
+            sim.inputs = vehicle_sim::Inputs { throttle: cli.auto_throttle, brake: cli.auto_brake, steer: cli.auto_steer, handbrake: false };
+        }
         let com_h = sim.rest_com_height();
         sim.pos = Vec3::new(x, hit.point[1] + com_h + cli.drop_height, z);
         sim.rot = glam::Quat::from_rotation_y(cli.car_heading.to_radians());
@@ -1039,6 +1123,7 @@ fn main() -> Result<()> {
         renderer: None,
         scene: None,
         orbit,
+        chase: true,
         fly,
         keys: HashSet::new(),
         last_frame: Instant::now(),
@@ -1056,7 +1141,7 @@ fn main() -> Result<()> {
         let Some(car) = &mut app.drop else { bail!("--dump-vehicle needs --drop-car") };
         let n = if app.cli.sim_steps > 0 { app.cli.sim_steps } else { 600 };
         car.step(n);
-        let mut out = String::from("step,px,py,pz,qx,qy,qz,qw,vx,vy,vz,wx,wy,wz,comp0,comp1,comp2,comp3\n");
+        let mut out = String::from("step,px,py,pz,qx,qy,qz,qw,vx,vy,vz,wx,wy,wz,comp0,comp1,comp2,comp3,fwd_speed,gear,rpm,steer\n");
         for l in &car.trace {
             out.push_str(l);
             out.push('\n');
