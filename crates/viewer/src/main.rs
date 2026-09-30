@@ -98,6 +98,9 @@ struct Cli {
     /// Constant brake for --dump-vehicle / --screenshot simulations (0..1)
     #[arg(long, default_value_t = 0.0)]
     auto_brake: f32,
+    /// Do not draw the collision-derived base ground under the world
+    #[arg(long)]
+    no_ground: bool,
     /// Keep the pure-white proxy meshes (hidden by default)
     #[arg(long)]
     show_white: bool,
@@ -625,6 +628,44 @@ impl App {
                 }
             }
         }
+        if self.cli.world && !self.cli.no_ground && !(self.overlay.enabled && self.overlay.only) {
+            if self.overlay.world.is_none() {
+                match load_collision(self.inst) {
+                    Ok(w) => self.overlay.world = Some(w),
+                    Err(e) => {
+                        tracing::warn!("base ground unavailable: {e:#}");
+                        self.cli.no_ground = true;
+                    }
+                }
+            }
+            if let (Some(r), Some(scene), Some(cw)) = (&self.renderer, &mut self.scene, &self.overlay.world) {
+                if !self.overlay.white_uploaded {
+                    scene.add_texture(r, WHITE_TEXTURE, &TextureData { width: 1, height: 1, rgba: vec![255; 4] });
+                    self.overlay.white_uploaded = true;
+                }
+                let radius = self.cli.draw_distance.min(600.0);
+                let mut uploaded = 0;
+                for (id, soup) in cw.soups_in([cam.x - radius, cam.z - radius], [cam.x + radius, cam.z + radius]) {
+                    let mesh = match self.overlay.ground_meshes.get(&id) {
+                        Some(&usize::MAX) => continue,
+                        Some(m) => *m,
+                        None if uploaded < 60 || deadline.is_none() => {
+                            uploaded += 1;
+                            let gm = ground_mesh(soup);
+                            if gm.indices.is_empty() {
+                                self.overlay.ground_meshes.insert(id, usize::MAX);
+                                continue;
+                            }
+                            let m = scene.add_mesh(r, &gm);
+                            self.overlay.ground_meshes.insert(id, m);
+                            m
+                        }
+                        None => continue,
+                    };
+                    per_mesh.entry(mesh).or_default().push(IDENTITY);
+                }
+            }
+        }
         if self.overlay.enabled {
             if self.overlay.world.is_none() {
                 match load_collision(self.inst) {
@@ -953,6 +994,8 @@ struct Overlay {
     meshes: HashMap<u32, usize>,
     colour_mode: usize,
     white_uploaded: bool,
+    /// soup id -> mesh id for the collision-derived base ground
+    ground_meshes: HashMap<u32, usize>,
 }
 
 const COLOUR_MODES: [&str; 6] = ["walkability", "props byte 0", "props byte 1", "props byte 2", "props byte 3", "tail byte 0"];
@@ -1019,6 +1062,39 @@ fn soup_mesh(s: &collision_bp::Soup, mode: usize) -> MeshData {
             let base = vertices.len() as u32;
             for q in t {
                 vertices.push(Vertex { pos: q, nrm: n.to_array(), uv: [0.0, 0.0], color: col });
+            }
+            indices.extend([base, base + 1, base + 2]);
+        }
+    }
+    MeshData { vertices, indices, slots: [Some(WHITE_TEXTURE), None, None, None], cutout: false }
+}
+
+/// Base ground for the world: the upward-facing collision triangles as plain asphalt, dropped a few
+/// centimetres so the road decals drawn on the same surface stay on top. Stand-in for the real
+/// road/terrain surfaces, which are not decoded (research/formats/world.md).
+fn ground_mesh(s: &collision_bp::Soup) -> MeshData {
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    for p in &s.polys {
+        let a = s.vertices[p.v[0] as usize];
+        let b = s.vertices[p.v[1] as usize];
+        let c = s.vertices[p.v[2] as usize];
+        let tris: Vec<[[f32; 3]; 3]> = match p.v3 {
+            Some(i3) => vec![[a, b, c], [b, s.vertices[i3 as usize], c]],
+            None => vec![[a, b, c]],
+        };
+        for t in tris {
+            let (u, v) = (Vec3::from(t[1]) - Vec3::from(t[0]), Vec3::from(t[2]) - Vec3::from(t[0]));
+            let mut n = u.cross(v).normalize_or_zero();
+            if n.y < 0.0 {
+                n = -n;
+            }
+            if n.y < 0.6 {
+                continue; // walls and steep faces
+            }
+            let base = vertices.len() as u32;
+            for q in t {
+                vertices.push(Vertex { pos: [q[0], q[1] - 0.06, q[2]], nrm: n.to_array(), uv: [0.0, 0.0], color: [58, 58, 62, 255] });
             }
             indices.extend([base, base + 1, base + 2]);
         }

@@ -21,7 +21,8 @@ Evidence: 81,469 instances plotted give a map-shaped point cloud; a 150 m region
 ## Not decoded yet
 - 0x10011 (174 records of 0x50 bytes: a 3x4 transform plus `{6, 0x6e060, 0xc0ffff, 0}`), no model imports: probably instances referencing entries in 0x10010's model table by index.
 - 0x10010 (49 imports: 13 local models, 36 external), 0x10016 (boxes / paths?), `WORLDCOL.BIN`, `PVS.BNDL`.
-- Base terrain / asphalt: with the white proxy slabs hidden, roads show only their decal layer (markings) over nothing, and there is no ground between roads; where the real ground comes from is UNKNOWN. A very large green plane appears in TRK_UNIT100 (a huge quad spanning hundreds of metres) - unexplained.
+- Base ground (stopgap, implemented): the viewer draws the upward-facing WORLDCOL triangles (normal y > 0.6) as flat dark asphalt 6 cm below the collision surface, so there is a continuous ground under the road decals and between roads (`--no-ground` turns it off). This is the drivable/collision surface, NOT the original's visual terrain; canal beds and other collision floors are drawn too, and real materials/textures are still UNKNOWN.
+- Base terrain / asphalt (original finding): with the white proxy slabs hidden, roads show only their decal layer (markings) over nothing, and there is no ground between roads; where the real ground comes from is UNKNOWN. A very large green plane appears in TRK_UNIT100 (a huge quad spanning hundreds of metres) - unexplained.
 - Streaming rules, LOD switching, visibility.
 
 ## Streaming viewer (implemented)
