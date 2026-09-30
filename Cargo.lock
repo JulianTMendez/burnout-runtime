@@ -2295,6 +2295,7 @@ name = "tools"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "assets",
  "bp_model",
  "bp_texture",
  "bp_vehicle",

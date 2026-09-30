@@ -27,7 +27,12 @@ path = "src/bin/bp_col.rs"
 name = "bp-veh"
 path = "src/bin/bp_veh.rs"
 
+[[bin]]
+name = "bp-texid"
+path = "src/bin/bp_texid.rs"
+
 [dependencies]
+assets.workspace = true
 platform.workspace = true
 bundle.workspace = true
 bp_texture.workspace = true

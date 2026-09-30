@@ -22,3 +22,9 @@ Depends on the shader. Observations on the Skyline-like coupe (VEH_CARBB1GT):
 ## Viewer
 `bp-viewer --screenshot out.png --mode grey|normals|1|2|3|4` renders offscreen; interactive: drag to orbit, wheel to zoom, keys G N 1-4 [ ].
 Known gaps: no wheels (`WHEELS/`), no shader emulation, mip 0 only, no alpha handling, paint colour not applied.
+
+## Findings from the black-lane / car-paint pass (viewer)
+- **Road decal layers are alpha-blended.** In the road material (shader id 1337901917, 5 sampler slots) slot 1 is a RGBA marking layer with a mean alpha of ~4/255 (e.g. `0xaf0521d1`: RGB ~ black, alpha ~ empty except lane lines); slot 2 is a grey grain texture, slot 3 a 1024x256 DXT5 wear/dirt layer, slots 4-5 the 8x8 dummy. Drawn opaque, the empty texels are black ("black lanes"). Fix: textures with mean alpha < 40/255 and > 50 % clear are drawn alpha-blended (depth-write off, small depth bias) over the base ground. STRONG for the marking layer, the grain/wear roles are UNKNOWN.
+- **Vehicle vertex colours are not tints.** Multiplying them over the textures gives rainbow noise (per-vertex data of unknown meaning, maybe paint/damage masks). The viewer ignores them for vehicles.
+- **Body paint.** Shader 1459396746 (slots: 1024^2 DXT5 detail/normal-like map with hatch pattern, 1024x512 AO, 256^2 DXT5, 1024x512 DXT1) and shader 22891915 (AO first). Paint colour is not in any texture; the viewer draws `--paint r,g,b` (default red) x the AO map. Shader ids are from CARBB1GT only (LIKELY for other cars).
+- Debug: `BP_DUMP_MATERIALS=1` prints shader id and slot textures (format, size) for every material loaded; `bp-texid --out dir <hex ids>` dumps textures from anywhere in the install as PNG.

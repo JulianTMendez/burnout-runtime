@@ -37,6 +37,8 @@ pub struct MeshData {
     pub slots: [Option<u64>; SLOTS],
     /// Discard texels with alpha < 0.5 (foliage, fences, ...).
     pub cutout: bool,
+    /// Alpha-blend over what is already drawn (road markings and other decal layers).
+    pub blend: bool,
 }
 
 /// How the fragment shader colours a mesh.
@@ -62,6 +64,7 @@ struct GpuMesh {
     index_count: u32,
     bind_groups: Vec<wgpu::BindGroup>,
     cutout: bool,
+    blend: bool,
 }
 
 pub struct Scene {
@@ -69,6 +72,7 @@ pub struct Scene {
     pub vertex_colors: bool,
     pipeline: wgpu::RenderPipeline,
     pipeline_cutout: wgpu::RenderPipeline,
+    pipeline_blend: wgpu::RenderPipeline,
     uniform_buf: wgpu::Buffer,
     uniform_bg: wgpu::BindGroup,
     tex_layout: wgpu::BindGroupLayout,
@@ -114,6 +118,18 @@ fn shade(i: VOut, cutout: bool) -> vec4<f32> {
     if (u.params.y > 0.5) { tint = i.col.rgb; }
     return vec4<f32>(c.rgb * tint * diff, 1.0);
 }
+fn shade_blend(i: VOut) -> vec4<f32> {
+    let n = normalize(i.n);
+    let l = normalize(vec3<f32>(0.4, 0.8, 0.5));
+    let diff = 0.25 + 0.75 * max(dot(n, l), 0.0);
+    let c = textureSample(tex, samp, i.uv);
+    if (u.params.x < 1.5) { discard; }
+    if (c.a < 0.01) { discard; }
+    var tint = vec3<f32>(1.0);
+    if (u.params.y > 0.5) { tint = i.col.rgb; }
+    return vec4<f32>(c.rgb * tint * diff, c.a);
+}
+@fragment fn fs_blend(i: VOut) -> @location(0) vec4<f32> { return shade_blend(i); }
 @fragment fn fs(i: VOut) -> @location(0) vec4<f32> { return shade(i, false); }
 @fragment fn fs_cutout(i: VOut) -> @location(0) vec4<f32> { return shade(i, true); }
 "#;
@@ -177,7 +193,7 @@ impl Scene {
         });
         let vattrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Unorm8x4];
         let iattrs = wgpu::vertex_attr_array![4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4];
-        let make_pipeline = |fs_entry: &str| d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let make_pipeline = |fs_entry: &str, blend: bool| d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("scene"),
             layout: Some(&pl),
             vertex: wgpu::VertexState {
@@ -203,7 +219,7 @@ impl Scene {
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: r.config.format,
-                    blend: None,
+                    blend: if blend { Some(wgpu::BlendState::ALPHA_BLENDING) } else { None },
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),
@@ -211,17 +227,18 @@ impl Scene {
             primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: DEPTH_FORMAT,
-                depth_write_enabled: true,
+                depth_write_enabled: !blend,
                 depth_compare: wgpu::CompareFunction::Less,
                 stencil: Default::default(),
-                bias: Default::default(),
+                bias: if blend { wgpu::DepthBiasState { constant: -8, slope_scale: -2.0, clamp: 0.0 } } else { Default::default() },
             }),
             multisample: Default::default(),
             multiview: None,
             cache: None,
         });
-        let pipeline = make_pipeline("fs");
-        let pipeline_cutout = make_pipeline("fs_cutout");
+        let pipeline = make_pipeline("fs", false);
+        let pipeline_cutout = make_pipeline("fs_cutout", false);
+        let pipeline_blend = make_pipeline("fs_blend", true);
         let sampler = d.create_sampler(&wgpu::SamplerDescriptor {
             address_mode_u: wgpu::AddressMode::Repeat,
             address_mode_v: wgpu::AddressMode::Repeat,
@@ -236,6 +253,7 @@ impl Scene {
             vertex_colors: true,
             pipeline,
             pipeline_cutout,
+            pipeline_blend,
             uniform_buf,
             uniform_bg,
             tex_layout,
@@ -294,6 +312,7 @@ impl Scene {
             index_count: m.indices.len() as u32,
             bind_groups,
             cutout: m.cutout,
+            blend: m.blend,
         };
         match self.free_meshes.pop() {
             Some(id) => {
@@ -464,11 +483,16 @@ impl Scene {
             pass.set_bind_group(0, &self.uniform_bg, &[]);
             pass.set_vertex_buffer(1, self.instance_buf.slice(..));
             // Opaque meshes first, then alpha-tested ones.
-            for cutout in [false, true] {
-                pass.set_pipeline(if cutout { &self.pipeline_cutout } else { &self.pipeline });
+            for kind in 0..3 {
+                pass.set_pipeline(match kind {
+                    0 => &self.pipeline,
+                    1 => &self.pipeline_cutout,
+                    _ => &self.pipeline_blend,
+                });
                 for ((mesh, _), range) in draws.iter().zip(&ranges) {
                     let Some(Some(g)) = self.meshes.get(*mesh) else { continue };
-                    if g.cutout != cutout {
+                    let this = if g.blend { 2 } else if g.cutout { 1 } else { 0 };
+                    if this != kind {
                         continue;
                     }
                     pass.set_bind_group(1, &g.bind_groups[slot], &[]);

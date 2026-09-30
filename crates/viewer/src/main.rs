@@ -98,6 +98,12 @@ struct Cli {
     /// Constant brake for --dump-vehicle / --screenshot simulations (0..1)
     #[arg(long, default_value_t = 0.0)]
     auto_brake: f32,
+    /// Body paint colour "r,g,b" (0-255) for vehicles; paint colour data is not decoded yet
+    #[arg(long, default_value = "190,30,30")]
+    paint: String,
+    /// Start with baked vertex colours off (toggle with V)
+    #[arg(long)]
+    no_vertex_colors: bool,
     /// Do not draw the collision-derived base ground under the world
     #[arg(long)]
     no_ground: bool,
@@ -332,6 +338,19 @@ struct Streamer {
     tex_refs: HashMap<u64, (usize, usize)>,
     gpu_bytes: usize,
     evicted_models: usize,
+    /// Bundles holding vehicle parts: their vertex colours are not tints, and body paint is
+    /// applied from `paint`.
+    vehicle_files: HashSet<u32>,
+    paint: [u8; 4],
+}
+
+/// Shader ids (from the material's shader import) of vehicle body paint: the variant with a
+/// detail map first (AO in slot 2) and the one that starts with AO. LIKELY, seen on CARBB1GT.
+const PAINT_SHADER_WITH_DETAIL: u64 = 1459396746;
+const PAINT_SHADER_AO_FIRST: u64 = 22891915;
+
+fn is_paint_shader(s: u64) -> bool {
+    s == PAINT_SHADER_WITH_DETAIL || s == PAINT_SHADER_AO_FIRST
 }
 
 /// Approximate GPU memory allowed for streamed meshes and textures.
@@ -340,12 +359,24 @@ fn gpu_budget() -> usize {
 }
 
 impl Streamer {
-    fn to_mesh_data(m: &bp_world::PreparedMesh) -> MeshData {
+    fn to_mesh_data(m: &bp_world::PreparedMesh, vehicle: Option<[u8; 4]>) -> MeshData {
         let d = &m.mesh;
+        let mut slots = m.slots;
+        // Vehicle vertex colours hold other data (they render as rainbow noise), so they are not
+        // used as tints. Body-paint materials: slot 1 is a fine detail/normal-like map and the
+        // ambient-occlusion map is next to it; draw paint colour x AO (paint colour itself is a
+        // shader constant that is not decoded, hence the `--paint` option).
+        let colour = |i: usize| match vehicle {
+            None => d.colors[i],
+            Some(paint) => if m.shader.is_some_and(is_paint_shader) { paint } else { [255, 255, 255, 255] },
+        };
+        if vehicle.is_some() && m.shader == Some(PAINT_SHADER_WITH_DETAIL) {
+            slots[0] = slots[1];
+        }
         let vertices = (0..d.positions.len())
-            .map(|i| Vertex { pos: d.positions[i], nrm: d.normals[i], uv: d.uvs[i], color: d.colors[i] })
+            .map(|i| Vertex { pos: d.positions[i], nrm: d.normals[i], uv: d.uvs[i], color: colour(i) })
             .collect();
-        MeshData { vertices, indices: d.indices.clone(), slots: m.slots, cutout: m.cutout }
+        MeshData { vertices, indices: d.indices.clone(), slots, cutout: m.cutout, blend: m.blend }
     }
 
     /// Free least-recently-used models (and textures nothing else uses) when over budget.
@@ -431,7 +462,7 @@ impl Streamer {
                             textures.push(*k);
                         }
                     }
-                    scene.add_mesh(r, &Self::to_mesh_data(m))
+                    scene.add_mesh(r, &Self::to_mesh_data(m, self.vehicle_files.contains(&file).then_some(self.paint)))
                 })
                 .collect();
             for k in &textures {
@@ -768,7 +799,9 @@ impl ApplicationHandler for App {
                 return;
             }
         };
-        self.scene = Some(Scene::new(&r));
+        let mut scene = Scene::new(&r);
+        scene.vertex_colors = !self.cli.no_vertex_colors;
+        self.scene = Some(scene);
         self.renderer = Some(r);
         if let Some(car) = &mut self.drop {
             if self.cli.sim_steps > 0 {
@@ -1066,7 +1099,7 @@ fn soup_mesh(s: &collision_bp::Soup, mode: usize) -> MeshData {
             indices.extend([base, base + 1, base + 2]);
         }
     }
-    MeshData { vertices, indices, slots: [Some(WHITE_TEXTURE), None, None, None], cutout: false }
+    MeshData { vertices, indices, slots: [Some(WHITE_TEXTURE), None, None, None], cutout: false, blend: false }
 }
 
 /// Base ground for the world: the upward-facing collision triangles as plain asphalt, dropped a few
@@ -1099,7 +1132,7 @@ fn ground_mesh(s: &collision_bp::Soup) -> MeshData {
             indices.extend([base, base + 1, base + 2]);
         }
     }
-    MeshData { vertices, indices, slots: [Some(WHITE_TEXTURE), None, None, None], cutout: false }
+    MeshData { vertices, indices, slots: [Some(WHITE_TEXTURE), None, None, None], cutout: false, blend: false }
 }
 
 fn parse_pair(s: &str) -> Option<(f32, f32)> {
@@ -1262,6 +1295,18 @@ fn main() -> Result<()> {
         });
     }
 
+    let paint = {
+        let v: Vec<u8> = cli.paint.split(',').filter_map(|t| t.trim().parse().ok()).collect();
+        if v.len() == 3 { [v[0], v[1], v[2], 255] } else { [190, 30, 30, 255] }
+    };
+    let mut vehicle_files: HashSet<u32> = HashSet::new();
+    if let Content::Vehicle(parts) = &content {
+        vehicle_files.extend(parts.iter().map(|p| p.file));
+    }
+    if let Some(d) = &drop {
+        vehicle_files.extend(d.body.iter().map(|p| p.file));
+        vehicle_files.insert(d.wheel_file);
+    }
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut app = App {
@@ -1281,6 +1326,8 @@ fn main() -> Result<()> {
             tex_refs: HashMap::new(),
             gpu_bytes: 0,
             evicted_models: 0,
+            vehicle_files,
+            paint,
         },
         cli,
         content,

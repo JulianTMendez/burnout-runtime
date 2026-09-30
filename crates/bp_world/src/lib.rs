@@ -122,6 +122,10 @@ pub struct PreparedMesh {
     /// Slot-0 texture looks like a cutout mask (part of the alpha channel is clearly
     /// transparent, part opaque) - a heuristic: some textures carry other data in alpha.
     pub cutout: bool,
+    /// Slot-0 texture is a mostly transparent decal layer (road markings): draw alpha-blended.
+    pub blend: bool,
+    /// Shader resource id of the mesh's material (selects how the slots are combined).
+    pub shader: Option<u64>,
 }
 
 pub struct PreparedModel {
@@ -142,7 +146,8 @@ pub struct DecodedTexture {
 
 pub struct ModelLoader<'a> {
     inst: &'a Install,
-    material_slots: HashMap<u64, [Option<u64>; SLOTS]>,
+    material_slots: HashMap<u64, ([Option<u64>; SLOTS], Option<u64>)>,
+    blend_textures: HashSet<u64>,
     known_textures: HashSet<u64>,
     white_textures: HashSet<u64>,
     cutout_textures: HashSet<u64>,
@@ -158,6 +163,7 @@ impl<'a> ModelLoader<'a> {
         ModelLoader {
             inst,
             material_slots: HashMap::new(),
+            blend_textures: HashSet::new(),
             known_textures: HashSet::new(),
             white_textures: HashSet::new(),
             cutout_textures: HashSet::new(),
@@ -201,29 +207,44 @@ impl<'a> ModelLoader<'a> {
                 out.skipped_meshes += 1;
                 continue;
             };
-            let slots = match mesh.material {
+            let (slots, shader) = match mesh.material {
                 Some(mid) => self.material(file, mid),
-                None => [None; SLOTS],
+                None => ([None; SLOTS], None),
             };
             if self.hide_white && slots[0].is_some_and(|k| self.white_textures.contains(&k)) {
                 out.hidden_white_meshes += 1;
                 continue;
             }
-            let cutout = slots[0].is_some_and(|k| self.cutout_textures.contains(&k));
-            out.meshes.push(PreparedMesh { mesh: dm, slots, cutout });
+            let blend = slots[0].is_some_and(|k| self.blend_textures.contains(&k));
+            let cutout = !blend && slots[0].is_some_and(|k| self.cutout_textures.contains(&k));
+            out.meshes.push(PreparedMesh { mesh: dm, slots, cutout, blend, shader });
         }
         Some(out)
     }
 
     /// material -> texture states (sampler order) -> textures.
-    fn material(&mut self, file: u32, material: u64) -> [Option<u64>; SLOTS] {
+    fn material(&mut self, file: u32, material: u64) -> ([Option<u64>; SLOTS], Option<u64>) {
         if let Some(s) = self.material_slots.get(&material) {
             return *s;
         }
         let inst = self.inst;
         let mut out = [None; SLOTS];
+        let mut shader = None;
         if let Ok(mat) = inst.load(material, Some(file)) {
             let parsed = Material::parse(&mat.imports, |id| inst.type_of(id, Some(file)));
+            if std::env::var_os("BP_DUMP_MATERIALS").is_some() {
+                let mut line = format!("material {material:#x} shader {:?}:", parsed.shader);
+                for ts_id in &parsed.texture_states {
+                    if let Ok(ts) = inst.load(*ts_id, Some(file)) {
+                        if let Some(t) = texture_of_state(&ts.imports) {
+                            let d = inst.load(t, Some(ts.file)).ok().and_then(|l| TextureHeader::parse(&l.main).ok());
+                            line += &format!("  [{t:#x} {:?}]", d.map(|h| (h.format, h.width, h.height)));
+                        }
+                    }
+                }
+                eprintln!("{line}");
+            }
+            shader = parsed.shader;
             for (slot, ts_id) in parsed.texture_states.iter().take(SLOTS).enumerate() {
                 let Ok(ts) = inst.load(*ts_id, Some(file)) else { continue };
                 let Some(tex_id) = texture_of_state(&ts.imports) else { continue };
@@ -232,8 +253,8 @@ impl<'a> ModelLoader<'a> {
                 }
             }
         }
-        self.material_slots.insert(material, out);
-        out
+        self.material_slots.insert(material, (out, shader));
+        (out, shader)
     }
 
     fn ensure_texture(&mut self, id: u64, prefer: u32) -> bool {
@@ -254,7 +275,11 @@ impl<'a> ModelLoader<'a> {
                     self.white_textures.insert(id);
                 }
                 let clear = d.rgba.chunks_exact(4).filter(|c| c[3] < 128).count() as f32 / (d.rgba.len() / 4).max(1) as f32;
-                if (0.02..0.98).contains(&clear) {
+                let mean_alpha = d.rgba.chunks_exact(4).map(|c| c[3] as u64).sum::<u64>() as f32 / (d.rgba.len() / 4).max(1) as f32;
+                if mean_alpha < 40.0 && clear > 0.5 {
+                    // decal layer: mostly transparent with marks on it
+                    self.blend_textures.insert(id);
+                } else if (0.02..0.98).contains(&clear) {
                     self.cutout_textures.insert(id);
                 }
                 self.known_textures.insert(id);
