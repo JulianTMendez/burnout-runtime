@@ -136,6 +136,53 @@ pub struct Hit {
     pub tail: [u8; 4],
 }
 
+/// A sphere touching world geometry.
+#[derive(Debug, Clone, Copy)]
+pub struct SphereContact {
+    /// Closest point on the triangle.
+    pub point: [f32; 3],
+    /// Unit normal facing the sphere centre.
+    pub normal: [f32; 3],
+    /// How far the sphere is inside the surface (radius - distance).
+    pub depth: f32,
+    pub props: u32,
+}
+
+/// Closest point to `p` on triangle `abc`.
+fn closest_on_triangle(p: [f32; 3], a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> [f32; 3] {
+    let (ab, ac, ap) = (sub(b, a), sub(c, a), sub(p, a));
+    let (d1, d2) = (dot(ab, ap), dot(ac, ap));
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return a;
+    }
+    let bp = sub(p, b);
+    let (d3, d4) = (dot(ab, bp), dot(ac, bp));
+    if d3 >= 0.0 && d4 <= d3 {
+        return b;
+    }
+    let vc = d1 * d4 - d3 * d2;
+    let at = |t: f32, o: [f32; 3], d: [f32; 3]| [o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t];
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        return at(d1 / (d1 - d3), a, ab);
+    }
+    let cp = sub(p, c);
+    let (d5, d6) = (dot(ab, cp), dot(ac, cp));
+    if d6 >= 0.0 && d5 <= d6 {
+        return c;
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        return at(d2 / (d2 - d6), a, ac);
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        return at((d4 - d3) / ((d4 - d3) + (d5 - d6)), b, sub(c, b));
+    }
+    let denom = 1.0 / (va + vb + vc);
+    let (v, w) = (vb * denom, vc * denom);
+    [a[0] + ab[0] * v + ac[0] * w, a[1] + ab[1] * v + ac[1] * w, a[2] + ab[2] * v + ac[2] * w]
+}
+
 const CELL: f32 = 128.0;
 
 #[derive(Default)]
@@ -295,6 +342,46 @@ impl CollisionWorld {
             }
         }
         best
+    }
+
+    /// Every triangle the sphere penetrates, deepest first (at most `max` of them).
+    pub fn sphere_contacts(&self, centre: [f32; 3], radius: f32, max: usize) -> Vec<SphereContact> {
+        let mut out: Vec<SphereContact> = Vec::new();
+        for (_, s) in self.soups_in([centre[0] - radius, centre[2] - radius], [centre[0] + radius, centre[2] + radius]) {
+            if (0..3).any(|k| centre[k] + radius < s.min[k] || centre[k] - radius > s.max[k]) {
+                continue;
+            }
+            for p in &s.polys {
+                let a = s.vertices[p.v[0] as usize];
+                let b = s.vertices[p.v[1] as usize];
+                let c = s.vertices[p.v[2] as usize];
+                let mut tris = [Some((a, b, c)), None];
+                if let Some(i3) = p.v3 {
+                    tris[1] = Some((b, s.vertices[i3 as usize], c));
+                }
+                for (a, b, c) in tris.into_iter().flatten() {
+                    let q = closest_on_triangle(centre, a, b, c);
+                    let d = sub(centre, q);
+                    let dist = dot(d, d).sqrt();
+                    if dist >= radius {
+                        continue;
+                    }
+                    let mut n = cross(sub(b, a), sub(c, a));
+                    let l = dot(n, n).sqrt();
+                    if l < 1e-12 {
+                        continue;
+                    }
+                    n = [n[0] / l, n[1] / l, n[2] / l];
+                    if dot(n, d) < 0.0 || (dist < 1e-6 && dot(n, sub(centre, a)) < 0.0) {
+                        n = [-n[0], -n[1], -n[2]];
+                    }
+                    out.push(SphereContact { point: q, normal: n, depth: radius - dist, props: p.props });
+                }
+            }
+        }
+        out.sort_by(|a, b| b.depth.total_cmp(&a.depth));
+        out.truncate(max);
+        out
     }
 
     /// Height of the highest surface at or below `from_y` at (x, z), searching `max_drop` down.

@@ -178,6 +178,22 @@ impl AnyCar {
         st.is_drifting().then(|| (format!("{:?}", st.dir), st.drift_scale))
     }
 
+    /// Mass and world inverse inertia, for the faithful body only.
+    pub fn mass_and_inverse_inertia(&self) -> Option<(f32, glam::Mat3)> {
+        match self {
+            AnyCar::Legacy(_) => None,
+            AnyCar::Faithful(c) => Some((c.body.mass, c.body.world_inverse_inertia())),
+        }
+    }
+
+    /// Closing speed (m/s) from which an impact counts as a crash, when known.
+    pub fn crash_speed_mps(&self) -> Option<f32> {
+        match self {
+            AnyCar::Legacy(s) => s.crash_model.as_ref().and_then(|m| m.params.crash_speed_mps),
+            AnyCar::Faithful(c) => c.crash_model.as_ref().and_then(|m| m.params.crash_speed_mps),
+        }
+    }
+
     /// True when no wheel touches the road.
     pub fn airborne(&self) -> bool {
         match self {

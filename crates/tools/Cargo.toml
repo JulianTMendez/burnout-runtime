@@ -35,6 +35,10 @@ path = "src/bin/bp_veh.rs"
 name = "bp-texid"
 path = "src/bin/bp_texid.rs"
 
+[[bin]]
+name = "bp-skin"
+path = "src/bin/bp_skin.rs"
+
 [dependencies]
 assets.workspace = true
 platform.workspace = true

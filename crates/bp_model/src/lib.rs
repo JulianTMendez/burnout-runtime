@@ -53,6 +53,9 @@ pub mod semantic {
     pub const UV0: u32 = 6;
     /// 4-byte element (format 5); LIKELY a baked vertex colour, byte order UNKNOWN.
     pub const COLOR: u32 = 0x0e;
+    /// Skin weights (format 8, 4 bytes) on deformable vehicle parts; always paired with a 0x0e
+    /// element that then holds the three skin point indices instead of a colour.
+    pub const SKIN_WEIGHTS: u32 = 0x0f;
 }
 
 /// Element format codes. 2 = float3 and 1 = float2 are STRONG; 5 and 8 unknown.
@@ -310,6 +313,26 @@ pub struct DecodedMesh {
     /// Raw 4 bytes of the colour element (255,255,255,255 when the mesh has none).
     pub colors: Vec<[u8; 4]>,
     pub indices: Vec<u32>,
+    /// Per-vertex skin binding of deformable vehicle parts (empty otherwise).
+    pub skin: Vec<SkinVertex>,
+}
+
+/// Three skin point indices (rows of the car's skin-offset array) and the first two weights as
+/// bytes; the third weight is what remains of 255. STRONG for the indices (every value is below
+/// 128 and clusters per part), LIKELY for the weight encoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SkinVertex {
+    pub index: [u8; 3],
+    pub weight: [u8; 2],
+}
+
+impl SkinVertex {
+    /// Normalised weights for the three indices.
+    pub fn weights(&self) -> [f32; 3] {
+        let w0 = self.weight[0] as f32 / 255.0;
+        let w1 = self.weight[1] as f32 / 255.0;
+        [w0, w1, (1.0 - w0 - w1).max(0.0)]
+    }
 }
 
 fn mesh_score(r: &Renderable, m: &Mesh, stride: u32, d: &VertexDescriptor) -> f32 {
@@ -337,6 +360,16 @@ pub fn decode_mesh(
     m: &Mesh,
     descriptor_of: impl Fn(u64) -> Option<VertexDescriptor>,
 ) -> Option<DecodedMesh> {
+    let (stride, d) = choose_layout(r, m, descriptor_of)?;
+    decode_with_layout(r, m, stride, &d)
+}
+
+/// The stride and descriptor chosen for a mesh (see `decode_mesh`).
+pub fn choose_layout(
+    r: &Renderable,
+    m: &Mesh,
+    descriptor_of: impl Fn(u64) -> Option<VertexDescriptor>,
+) -> Option<(u32, VertexDescriptor)> {
     let mut best: Option<(f32, u32, VertexDescriptor)> = None;
     for id in m.descriptors.iter().flatten() {
         let Some(d) = descriptor_of(*id) else { continue };
@@ -347,18 +380,24 @@ pub fn decode_mesh(
         }
     }
     let (sc, stride, d) = best?;
-    if sc < 0.95 {
-        return None;
-    }
+    (sc >= 0.95).then_some((stride, d))
+}
+
+fn decode_with_layout(r: &Renderable, m: &Mesh, stride: u32, d: &VertexDescriptor) -> Option<DecodedMesh> {
     let po = d.find(semantic::POSITION)?.offset;
     let no = d.find(semantic::NORMAL).map(|e| e.offset);
     let uo = d.find(semantic::UV0).map(|e| e.offset);
     let co = d.find(semantic::COLOR).filter(|e| e.format == 5).map(|e| e.offset);
+    let skin_off = d.find(semantic::SKIN_WEIGHTS).filter(|e| e.format == 8).map(|e| e.offset).zip(co);
     let mut out = DecodedMesh::default();
     for v in m.base_vertex..m.base_vertex + m.num_vertices {
         out.positions.push(r.read_f32s::<3>(stride, v, po)?);
         out.normals.push(no.and_then(|o| r.read_f32s::<3>(stride, v, o)).unwrap_or([0.0, 1.0, 0.0]));
         out.uvs.push(uo.and_then(|o| r.read_f32s::<2>(stride, v, o)).unwrap_or([0.0, 0.0]));
+        if let Some((wo, io)) = skin_off {
+            let (w, i) = (r.read_bytes4(stride, v, wo)?, r.read_bytes4(stride, v, io)?);
+            out.skin.push(SkinVertex { index: [i[0], i[1], i[2]], weight: [w[0], w[1]] });
+        }
         out.colors.push(co.and_then(|o| r.read_bytes4(stride, v, o)).unwrap_or([255; 4]));
     }
     for t in 0..m.triangle_count {

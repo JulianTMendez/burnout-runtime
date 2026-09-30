@@ -33,3 +33,15 @@ IK part (480 B): graphics transform (64), bounding-box spec @64 (orientation + 1
 1. Sensor model (displacement along limits, neighbour propagation, absorption levels) and feed it from the body contacts.
 2. Tag/driven point solve and skin offsets; decode the per-vertex skinning (the car meshes' 4-byte vertex element that renders as rainbow noise when read as a colour is the prime suspect) and draw the deformed body.
 3. Joints, hinged and detached parts, wheels, glass.
+
+
+## Runtime model (implemented in `bp_deform::solve`, used by the viewer)
+Confidence STRONG unless marked. Everything is in the handling-body frame (origin = COM; the model frame is handling + `mesh_offset`, rotation identity on CARBB1GT).
+- **Sensor**: a sphere whose centre starts at its rest offset. A contact impulse is projected on the six body axes (+x -x +y -y +z -z); each positive projection calls the sensor's apply step: room = min(limit[dir] x setScale x allowedFactor - used, distance to the hull box), `absorbed = proj * base^(60 dt)` with `base = min(allowedFactor, absorption*(1-p) + absorption*p*min(v / (speedForMax*dirScale), 1))`, travel = `min(absorbed * invInertia * dt, room)`. Half of `absorbed` is handed to the neighbour named by `next[dir]` (slot = sensor scene index, 0 = vehicle body, ends the chain); each neighbour moves by `passed * absorption * invInertia * dt` up to its own limit and forwards the same amount. `invInertia` is the contact denominator `1/m + n.((I^-1 (r x n)) x r)`.
+- Tables (from the original's image): absorption curves for sets Normal / AI crashing / Player extreme crash / Shutdown / Invincible x level 0..9; limit scale per set 1, 1, 1.5, 1.25, 1; speed-for-max scale per direction 0.5, 0.5, 1, 0.2, 1, 1; normal driving allows 20 % of the limits and absorption, a crash 100 %.
+- **Tag point** = weighted blend of (sensor A centre + offset A) and (sensor B centre + offset B). Rest pose reproduces the authored rest positions exactly (max error 0 on CARBB1GT).
+- **Driven point**: two-pass distance constraint (distance A from tag A, then distance B from tag B), each pass discarding the component of the offset that points against the stored "outward" side vector. Tag indices are global.
+- **Skin-offset array** (128 rows on CARBB1GT): skinned tag points in tag order (99), then every part's driven points (29) = exactly 128. Row = position - rest position.
+- **Vertex skinning**: vertex element semantic 0x0e (format 5) holds three row indices, semantic 0x0f (format 8) the first two weights as bytes (third = 255 - sum). Vertex offset = sum(weight * row offset), added in part space through the inverse of the part's placement.
+- LIKELY / UNKNOWN: the hull box that stops sensors (the original uses a drive-time limit attribute that is not decoded); scratch marks; box-clamped part types; wheel tag points; joints, detachment and glass are not ported yet.
+- Viewer: sensor spheres are tested against the world triangles each sim step (pre-step velocity, predicted pose), road contacts are ignored while upright, a hit at or above the car's crash speed switches deformation to full strength for 3 s.

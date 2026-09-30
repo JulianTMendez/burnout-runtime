@@ -110,6 +110,15 @@ struct Cli {
     /// Disable the slow-motion crash replay camera (toggle with X)
     #[arg(long)]
     no_crash_cam: bool,
+    /// Start with the orbit camera instead of the chase camera (toggle with H)
+    #[arg(long)]
+    no_chase: bool,
+    /// Debug: before the first frame, hit the car with a synthetic impact at this speed (m/s) on
+    /// the side given by --dent-side (front, rear, left, right)
+    #[arg(long)]
+    dent: Option<f32>,
+    #[arg(long, default_value = "front")]
+    dent_side: String,
     /// Do not draw the collision-derived base ground under the world
     #[arg(long)]
     no_ground: bool,
@@ -378,8 +387,20 @@ fn load_camera(inst: &Install, vehicle: &str) -> Option<[f32; 17]> {
     bp_vehicle::parse_camera_external(&inst.load(vault, Some(file)).ok()?.main)
 }
 
+/// The vehicle's deformation spec (sensors, tag points, driven points, parts).
+fn load_deform_spec(inst: &Install, vehicle: &str) -> Option<std::sync::Arc<bp_deform::DeformationSpec>> {
+    let id = vehicle.strip_prefix("VEH_").and_then(|v| v.strip_suffix("_GR.BIN"))?;
+    let file = inst.file_index(&format!("VEHICLES/VEH_{id}_AT.BIN"))?;
+    let at = *inst.ids_of_type(file, 0x1001c).ok()?.first()?;
+    bp_deform::DeformationSpec::parse(&inst.load(at, Some(file)).ok()?.main).ok().map(std::sync::Arc::new)
+}
+
 /// A vehicle simulated on the collision world.
 struct DropCar {
+    deform: Option<bp_deform::solve::DeformState>,
+    /// Seconds the car stays in the crashing state after a hard hit (full-strength deformation).
+    crash_timer: f32,
+    deform_dirty: bool,
     camera: bp_camera::ChaseCamera,
     cam_pose: Option<bp_camera::CameraPose>,
     time_in_air: f32,
@@ -437,10 +458,65 @@ impl DropCar {
         self.cam_pose = Some(self.camera.update(&view, dt));
     }
 
+    /// Feed this step's sensor-sphere contacts with the world to the deformation model. Uses the
+    /// velocity before the step, at the pose the step is about to reach.
+    fn deform_contacts(&mut self, dt: f32) {
+        let Some(def) = &mut self.deform else { return };
+        let Some((mass, inv_i)) = self.sim.mass_and_inverse_inertia() else { return };
+        let rot = glam::Mat3::from_quat(self.sim.rot());
+        let pos = self.sim.pos();
+        let (lin, ang) = (self.sim.lin_vel(), self.sim.ang_vel());
+        let upright = rot.y_axis.y > 0.5;
+        let origin = Vec3::from(def.spec.mesh_offset) - Vec3::new(0.0, self.com_h, 0.0);
+        self.crash_timer = (self.crash_timer - dt).max(0.0);
+        let crash_speed = self.sim.crash_speed_mps();
+        let predicted = pos + lin * dt;
+        for i in 0..def.spec.sensors.len() {
+            let radius = def.spec.sensors[i].radius;
+            let centre = predicted + rot * (Vec3::from(def.centres[i]) + origin);
+            for c in self.ground.sphere_contacts(centre.to_array(), radius, 3) {
+                let n = Vec3::from(c.normal);
+                if upright && n.y > 0.7 {
+                    continue; // the suspension owns the road
+                }
+                let point = Vec3::from(c.point);
+                let r = point - pos;
+                let vn = (lin + ang.cross(r)).dot(n);
+                if vn >= -0.05 {
+                    continue;
+                }
+                let d = 1.0 / mass + n.dot((inv_i * r.cross(n)).cross(r));
+                let j = -vn / d;
+                if crash_speed.is_some_and(|s| -vn >= s) {
+                    self.crash_timer = 3.0;
+                }
+                let local = rot.transpose() * (n * j);
+                let imp = bp_deform::solve::Impulse {
+                    local: local.to_array(),
+                    inv_inertia: d,
+                    speed: -vn,
+                    dt,
+                    set: bp_deform::solve::AbsorptionSet::Normal,
+                    crashing: self.crash_timer > 0.0,
+                };
+                def.apply_impulse(i, &imp);
+                self.deform_dirty = true;
+            }
+        }
+        def.update();
+    }
+
     fn step(&mut self, n: u32) {
+        for _ in 0..n {
+            self.deform_contacts(1.0 / SIM_HZ as f32);
+            self.step_once();
+        }
+    }
+
+    fn step_once(&mut self) {
         let DropCar { sim, ground, trace, .. } = self;
         let g = |o: [f32; 3], d: [f32; 3], max: f32| ground.raycast(o, d, max).map(|h| (h.t, h.normal));
-        for _ in 0..n {
+        for _ in 0..1 {
             sim.step(1.0 / SIM_HZ as f32, &g);
             if trace.len() < 200_000 {
                 let (p, q, v, w) = (sim.pos(), sim.rot(), sim.lin_vel(), sim.ang_vel());
@@ -481,8 +557,16 @@ enum Content {
 
 // ---------------------------------------------------------------- GPU model cache
 
+/// Rest vertices and skin bindings of a deformable vehicle mesh.
+struct SkinSource {
+    vertices: Vec<Vertex>,
+    skin: Vec<bp_model::SkinVertex>,
+}
+
 struct GpuModel {
     meshes: Vec<usize>,
+    /// Same length as `meshes`: skin data of deformable vehicle meshes.
+    skins: Vec<Option<SkinSource>>,
     center: Vec3,
     radius: f32,
     /// Approximate GPU bytes of the meshes.
@@ -642,6 +726,7 @@ impl Streamer {
             self.loaded_models += 1;
             let mut bytes = 0;
             let mut textures: Vec<u64> = Vec::new();
+            let mut skins: Vec<Option<SkinSource>> = Vec::new();
             let meshes = p
                 .meshes
                 .iter()
@@ -652,7 +737,10 @@ impl Streamer {
                             textures.push(*k);
                         }
                     }
-                    scene.add_mesh(r, &Self::to_mesh_data(m, self.vehicle_files.contains(&file).then_some(self.paint)))
+                    let data = Self::to_mesh_data(m, self.vehicle_files.contains(&file).then_some(self.paint));
+                    let id = scene.add_mesh(r, &data);
+                    skins.push((self.vehicle_files.contains(&file) && !m.mesh.skin.is_empty()).then(|| SkinSource { vertices: data.vertices.clone(), skin: m.mesh.skin.clone() }));
+                    id
                 })
                 .collect();
             for k in &textures {
@@ -666,6 +754,7 @@ impl Streamer {
             self.gpu_bytes += bytes;
             Rc::new(GpuModel {
                 meshes,
+                skins,
                 center: Vec3::new(p.sphere[0], p.sphere[1], p.sphere[2]),
                 radius: p.sphere[3],
                 bytes,
@@ -826,6 +915,38 @@ impl App {
         match &self.fly {
             Some(f) => (f.view_proj(aspect, self.cli.draw_distance * 2.0 + 200.0), f.eye),
             None => (self.orbit.view_proj(aspect), self.orbit.eye()),
+        }
+    }
+
+    /// Skin the car's body meshes with the current deformation and upload them.
+    fn upload_deformation(&mut self) {
+        let (Some(r), Some(scene), Some(car)) = (&self.renderer, &mut self.scene, &mut self.drop) else { return };
+        let Some(def) = &car.deform else { return };
+        let displaced = def.max_displacement() > 1e-4;
+        if !displaced && !car.deform_dirty {
+            return;
+        }
+        car.deform_dirty = displaced;
+        let offsets: Vec<Vec3> = def.skin_offsets().into_iter().map(Vec3::from).collect();
+        for p in &car.body {
+            let Some(g) = self.streamer.get(r, scene, p.model, p.file, self.lod, None) else { continue };
+            let inv = glam::Mat3::from_mat4(p.matrix).inverse();
+            for (mesh, src) in g.meshes.iter().zip(&g.skins) {
+                let Some(src) = src else { continue };
+                let mut verts = src.vertices.clone();
+                for (v, s) in verts.iter_mut().zip(&src.skin) {
+                    let w = s.weights();
+                    let mut off = Vec3::ZERO;
+                    for k in 0..3 {
+                        if let Some(o) = offsets.get(s.index[k] as usize) {
+                            off += *o * w[k];
+                        }
+                    }
+                    let d = inv * off;
+                    v.pos = [v.pos[0] + d.x, v.pos[1] + d.y, v.pos[2] + d.z];
+                }
+                scene.update_mesh_vertices(r, *mesh, &verts);
+            }
         }
     }
 
@@ -1054,12 +1175,35 @@ impl ApplicationHandler for App {
                 for _ in 0..180 {
                     car.update_camera(1.0 / 60.0, (0.0, 0.0), false);
                 }
+                if let (Some(speed), Some(d)) = (self.cli.dent, &mut car.deform) {
+                    let (axis, pick): (Vec3, fn(&[f32; 3]) -> f32) = match self.cli.dent_side.as_str() {
+                        "rear" => (Vec3::Z, |o| -o[2]),
+                        "left" => (Vec3::NEG_X, |o| o[0]),
+                        "right" => (Vec3::X, |o| -o[0]),
+                        _ => (Vec3::NEG_Z, |o| o[2]),
+                    };
+                    let best = (0..d.spec.sensors.len()).map(|i| pick(&d.spec.sensors[i].offset)).fold(f32::MIN, f32::max);
+                    let hit: Vec<usize> = (0..d.spec.sensors.len()).filter(|&i| pick(&d.spec.sensors[i].offset) > best - 0.5).collect();
+                    let mass = 1360.0f32;
+                    for _ in 0..(speed as u32 + 4) {
+                        for &i in &hit {
+                            let imp = bp_deform::solve::Impulse { local: (axis * mass * speed * 0.6 / hit.len() as f32).to_array(), inv_inertia: 1.5 / mass, speed, dt: 1.0 / 60.0, set: bp_deform::solve::AbsorptionSet::Normal, crashing: true };
+                            d.apply_impulse(i, &imp);
+                        }
+                        d.update();
+                    }
+                    car.deform_dirty = true;
+                }
+                if let Some(d) = &car.deform {
+                    tracing::info!("deformation after {} steps: max sensor displacement {:.3} m, chain overruns {}", self.cli.sim_steps, d.max_displacement(), d.chain_overruns);
+                }
             }
         }
         if let Some(path) = self.cli.screenshot.clone() {
             let (pw, ph) = (1280u32, 720u32);
             let (vp, cam) = self.camera(pw as f32 / ph as f32);
             let draws = self.collect(vp, cam, None);
+            self.upload_deformation();
             let (r, scene) = (self.renderer.as_ref().unwrap(), self.scene.as_mut().unwrap());
             let rgba = scene.capture(r, pw, ph, vp, self.mode, [0.08, 0.10, 0.14], &draws);
             let f = std::io::BufWriter::new(std::fs::File::create(&path).expect("create png"));
@@ -1268,6 +1412,7 @@ impl ApplicationHandler for App {
                     let speed = if k(KeyCode::ShiftLeft) { base * 5.0 } else { base };
                     f.eye += v.normalize_or_zero() * speed * dt;
                 }
+                self.upload_deformation();
                 if let Some(r) = &self.renderer {
                     let aspect = r.aspect();
                     let (vp, cam) = self.camera(aspect);
@@ -1598,6 +1743,9 @@ fn main() -> Result<()> {
             |v| bp_camera::ChaseParams::from_record(&v),
         );
         drop = Some(DropCar {
+            deform: (!cli.legacy_physics).then(|| load_deform_spec(inst, &cli.vehicle)).flatten().map(bp_deform::solve::DeformState::new),
+            crash_timer: 0.0,
+            deform_dirty: false,
             camera: bp_camera::ChaseCamera::new(camera_params),
             cam_pose: None,
             time_in_air: 0.0,
@@ -1627,6 +1775,7 @@ fn main() -> Result<()> {
         vehicle_files.insert(d.wheel_file);
     }
     let cli_no_crash_cam = cli.no_crash_cam;
+    let cli_no_chase = cli.no_chase;
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut app = App {
@@ -1656,7 +1805,7 @@ fn main() -> Result<()> {
         renderer: None,
         scene: None,
         orbit,
-        chase: true,
+        chase: !cli_no_chase,
         crash_cam: None,
         crash_cam_enabled: !cli_no_crash_cam,
         fly,

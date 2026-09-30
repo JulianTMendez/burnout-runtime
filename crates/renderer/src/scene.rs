@@ -339,7 +339,7 @@ impl Scene {
             vb: d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: None,
                 contents: bytemuck::cast_slice(&m.vertices),
-                usage: wgpu::BufferUsages::VERTEX,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             }),
             ib: d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: None,
@@ -361,6 +361,13 @@ impl Scene {
                 self.meshes.push(Some(gpu));
                 self.meshes.len() - 1
             }
+        }
+    }
+
+    /// Replace a mesh's vertices (same count as the uploaded mesh), e.g. after deformation.
+    pub fn update_mesh_vertices(&self, r: &Renderer, id: usize, vertices: &[Vertex]) {
+        if let Some(Some(m)) = self.meshes.get(id) {
+            r.queue.write_buffer(&m.vb, 0, bytemuck::cast_slice(vertices));
         }
     }
 

@@ -27,6 +27,8 @@ pub const MAX_SKIN_POINTS: usize = 128;
 
 pub type Vec3 = [f32; 3];
 /// Four rows of a row-vector affine matrix (rotation rows 0-2, translation row 3); the 4th lane is padding.
+pub mod solve;
+
 pub type Affine = [[f32; 4]; 4];
 
 /// The six signed body axes used for sensor neighbours and per-direction limits.
@@ -447,6 +449,33 @@ impl DeformationSpec {
             collision_offset: r.v3(1680)?,
             inertia_tensor: r.v3(1696)?,
         })
+    }
+
+    /// A spec with no content, for tests of code that builds its own tables.
+    #[doc(hidden)]
+    pub fn empty_for_tests() -> Self {
+        DeformationSpec {
+            version: 1,
+            sensors: vec![],
+            tags: vec![],
+            driven: vec![],
+            parts: vec![],
+            glass: vec![],
+            generic_locators: vec![],
+            camera_locators: vec![],
+            light_locators: vec![],
+            handling_body_dimensions: [1.0; 3],
+            wheels: std::array::from_fn(|_| WheelSpec { position: [0.0; 3], scale: [1.0; 3], tag_point_index: 0 }),
+            car_to_handling: [[0.0; 4]; 4],
+            spec_id: 0,
+            num_vehicle_bodies: 0,
+            num_graphics_parts: 0,
+            com_offset: [0.0; 3],
+            mesh_offset: [0.0; 3],
+            rigid_body_offset: [0.0; 3],
+            collision_offset: [0.0; 3],
+            inertia_tensor: [0.0; 3],
+        }
     }
 
     /// Tag points owned by a part.
