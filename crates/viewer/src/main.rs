@@ -1044,7 +1044,7 @@ fn main() -> Result<()> {
     let mut fly = None;
     let content = if cli.world {
         let world = WorldIndex::build(inst)?;
-        let (x, z) = cli.at.as_deref().and_then(parse_pair).unwrap_or((2000.0, -1100.0));
+        let (x, z) = cli.at.as_deref().and_then(parse_pair).unwrap_or((2040.0, -1060.0));
         // Ground estimate: median y of instances near the start point.
         let mut ids = Vec::new();
         world.query(x, z, 120.0, &mut ids);
@@ -1084,7 +1084,7 @@ fn main() -> Result<()> {
         if !cli.world {
             bail!("--drop-car needs --world");
         }
-        let (x, z) = cli.at.as_deref().and_then(parse_pair).unwrap_or((2000.0, -1100.0));
+        let (x, z) = cli.at.as_deref().and_then(parse_pair).unwrap_or((2040.0, -1060.0));
         let ground = load_collision(inst)?;
         let hit = ground.raycast([x, 600.0, z], [0.0, -1.0, 0.0], 2000.0).with_context(|| format!("no ground under ({x}, {z})"))?;
         tracing::info!("ground at ({x}, {z}): y={:.2}, normal={:?}", hit.point[1], hit.normal);
