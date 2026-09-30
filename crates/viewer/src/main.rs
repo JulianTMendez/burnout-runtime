@@ -677,7 +677,10 @@ impl App {
                 0 => "R".to_string(),
                 n => n.to_string(),
             };
-            format!("  {:.0} km/h  gear {g}  {:.0} rpm  (WASD drive, Space handbrake, H chase cam)", c.sim.forward_speed() * 3.6, c.sim.rpm)
+            {
+                let drift = c.sim.drift_model.as_ref().filter(|d| d.state.is_drifting()).map_or(String::new(), |d| format!("  DRIFT {:?} scale {:.2}", d.state.dir, d.state.drift_scale));
+                format!("  {:.0} km/h  gear {g}  {:.0} rpm{drift}  (WASD drive, Space handbrake, H chase cam)", c.sim.forward_speed() * 3.6, c.sim.rpm)
+            }
         });
         format!(
             "bp-viewer  {what}{telemetry}  LOD {}  [{m}]  {fps:.0} fps  {inst} mesh-instances / {draws} draws  {} models ({} evicted) {} textures  {:.0} MB  {}",
