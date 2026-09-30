@@ -178,6 +178,29 @@ impl AnyCar {
         st.is_drifting().then(|| (format!("{:?}", st.dir), st.drift_scale))
     }
 
+    /// True when no wheel touches the road.
+    pub fn airborne(&self) -> bool {
+        match self {
+            AnyCar::Legacy(s) => s.state.iter().all(|w| w.compression <= 0.0),
+            AnyCar::Faithful(c) => c.susp.wheels.iter().all(|w| !w.contact.on_ground),
+        }
+    }
+
+    /// Seconds the boost has been held down (0 when not boosting).
+    pub fn time_boosting(&self) -> f32 {
+        match self {
+            AnyCar::Legacy(s) => s.boost_model.as_ref().map_or(0.0, |b| b.state.time_boosting),
+            AnyCar::Faithful(c) => c.boost.as_ref().map_or(0.0, |(_, s)| s.time_boosting),
+        }
+    }
+
+    pub fn max_boost_speed_mph(&self) -> f32 {
+        match self {
+            AnyCar::Legacy(s) => s.boost_model.as_ref().map_or(180.0, |b| b.params.max_speed_mph),
+            AnyCar::Faithful(c) => c.boost.as_ref().map_or(180.0, |(p, _)| p.max_speed_mph),
+        }
+    }
+
     pub fn crash_counts(&self) -> (u32, bool) {
         let cm = match self {
             AnyCar::Legacy(s) => s.crash_model.as_ref(),

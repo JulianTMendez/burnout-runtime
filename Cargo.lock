@@ -258,6 +258,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "bp_camera"
+version = "0.1.0"
+dependencies = [
+ "glam",
+]
+
+[[package]]
 name = "bp_deform"
 version = "0.1.0"
 dependencies = [
@@ -2449,6 +2456,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "assets",
+ "bp_camera",
  "bp_deform",
  "bp_material",
  "bp_model",

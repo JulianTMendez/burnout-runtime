@@ -35,3 +35,5 @@ See `research/UNKNOWN.md`. Highlights: real bundle validation, the original's si
 2. Validate `bp-bundle` across every bundle; fix header/entry layout per real data; compare against a community tool (Bundle Manager).
 3. Phase 3: world = `TRK_UNIT*_GR.BNDL` (369 units) + `WORLDCOL.BIN`; decode their unknown types.
 4. Milestone H/I: measure the original (0-100, turning radius, handbrake), decode the tyre/base/suspension/drift records, tune to measurements; decode collision property bits; world: mipmaps + worker-thread streaming, 0x10011/0x10010; paint colour source (unknown) (`TRK_UNIT*_GR.BNDL`) + mip layout. 
+
+- Chase camera: original external-camera behaviour ported (`crates/bp_camera`, `research/camera.md`); the viewer drives it from the faithful car with per-car tuning from the vault.

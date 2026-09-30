@@ -370,8 +370,20 @@ fn load_handling(inst: &Install, vehicle: &str) -> Result<bp_vehicle::Handling> 
     bp_vehicle::parse_handling(&inst.load(vault, Some(file))?.main).context("incomplete handling set")
 }
 
+/// The car's chase-camera tuning from its attribute vault, when present.
+fn load_camera(inst: &Install, vehicle: &str) -> Option<[f32; 17]> {
+    let id = vehicle.strip_prefix("VEH_").and_then(|v| v.strip_suffix("_GR.BIN"))?;
+    let file = inst.file_index(&format!("VEHICLES/VEH_{id}_AT.BIN"))?;
+    let vault = *inst.ids_of_type(file, 0x1c).ok()?.first()?;
+    bp_vehicle::parse_camera_external(&inst.load(vault, Some(file)).ok()?.main)
+}
+
 /// A vehicle simulated on the collision world.
 struct DropCar {
+    camera: bp_camera::ChaseCamera,
+    cam_pose: Option<bp_camera::CameraPose>,
+    time_in_air: f32,
+    seen_impact_step: u64,
     body: Vec<Placed>,
     wheel_model: u64,
     wheel_file: u32,
@@ -387,6 +399,44 @@ struct DropCar {
 const SIM_HZ: u32 = 60;
 
 impl DropCar {
+    /// Advance the chase camera by one rendered frame.
+    fn update_camera(&mut self, dt: f32, stick: (f32, f32), look_back: bool) {
+        let sim = &self.sim;
+        let rot = glam::Mat3::from_quat(sim.rot());
+        let origin = sim.pos() - rot.y_axis * self.com_h;
+        let v = sim.lin_vel();
+        let mph = sim.forward_speed() / bp_camera::MPH_TO_MPS;
+        let airborne = sim.airborne();
+        self.time_in_air = if airborne { self.time_in_air + dt } else { 0.0 };
+        let mut hardest = 0.0;
+        if let Some(imp) = sim.last_impact() {
+            if imp.step != self.seen_impact_step {
+                self.seen_impact_step = imp.step;
+                hardest = imp.closing_speed * 1500.0;
+            }
+        }
+        let (drift_label, drift_scale) = sim.drift_info().unzip();
+        let _ = drift_label;
+        let view = bp_camera::CarView {
+            eye_target: bp_camera::Frame { r: rot, t: origin },
+            linear_velocity: v,
+            speed_mph: mph,
+            reverse_gear: sim.gear() == 0 && sim.forward_speed() < -0.5,
+            crashing: false,
+            abs_drift_scale: drift_scale.map_or(0.0, f32::abs),
+            time_in_air: self.time_in_air,
+            all_wheels_off_ground: airborne,
+            ground_distance: None,
+            hardest_impact: hardest,
+            time_boosting: sim.time_boosting(),
+            max_boost_speed_mph: sim.max_boost_speed_mph(),
+            look_extent: Vec3::new(0.95, 0.6, 2.3),
+        };
+        self.camera.stick = stick;
+        self.camera.want_lookback = look_back;
+        self.cam_pose = Some(self.camera.update(&view, dt));
+    }
+
     fn step(&mut self, n: u32) {
         let DropCar { sim, ground, trace, .. } = self;
         let g = |o: [f32; 3], d: [f32; 3], max: f32| ground.raycast(o, d, max).map(|h| (h.t, h.normal));
@@ -764,6 +814,15 @@ struct App {
 
 impl App {
     fn camera(&self, aspect: f32) -> (Mat4, Vec3) {
+        if self.fly.is_none() && self.chase && self.crash_cam.is_none() {
+            if let Some(pose) = self.drop.as_ref().and_then(|d| d.cam_pose) {
+                let eye = pose.frame.t;
+                let view = Mat4::look_to_rh(eye, pose.frame.z(), pose.frame.y());
+                // the authored field of view is horizontal for a 16:9 picture
+                let vfov = 2.0 * ((pose.fov_deg.to_radians() * 0.5).tan() * 9.0 / 16.0).atan();
+                return (Mat4::perspective_rh(vfov, aspect, self.orbit.near, self.orbit.far) * view, eye);
+            }
+        }
         match &self.fly {
             Some(f) => (f.view_proj(aspect, self.cli.draw_distance * 2.0 + 200.0), f.eye),
             None => (self.orbit.view_proj(aspect), self.orbit.eye()),
@@ -937,7 +996,7 @@ impl App {
                 let crash = format!("{}{} hits  ", if crashed { "CRASHED  " } else { "" }, hits);
                 let drift = c.sim.drift_info().map_or(String::new(), |(d, sc)| format!("  DRIFT {d} scale {sc:.2}"));
                 let kind = if c.sim.is_faithful() { "" } else { "[legacy physics]  " };
-                format!("  {:.0} km/h  gear {g}  {:.0} rpm{drift}  {boost}{crash}{kind}(WASD drive, Space handbrake, Shift boost, H chase cam, X crash cam)", c.sim.forward_speed() * 3.6, c.sim.rpm())
+                format!("  {:.0} km/h  gear {g}  {:.0} rpm{drift}  {boost}{crash}{kind}(WASD drive, Space handbrake, Shift boost, H chase cam, Q/E look, B look back, X crash cam)", c.sim.forward_speed() * 3.6, c.sim.rpm())
             }
         });
         format!(
@@ -992,6 +1051,9 @@ impl ApplicationHandler for App {
             if self.cli.sim_steps > 0 {
                 car.step(self.cli.sim_steps);
                 self.orbit.center = car.sim.pos();
+                for _ in 0..180 {
+                    car.update_camera(1.0 / 60.0, (0.0, 0.0), false);
+                }
             }
         }
         if let Some(path) = self.cli.screenshot.clone() {
@@ -1166,6 +1228,11 @@ impl ApplicationHandler for App {
                         car.sim.clear_crashed(); // re-arm for the next crash
                     }
                     self.orbit.center = car.sim.pos() + Vec3::Y * 0.8;
+                    {
+                        let k = |c: KeyCode| self.keys.contains(&c);
+                        let look = k(KeyCode::KeyE) as i32 as f32 - k(KeyCode::KeyQ) as i32 as f32;
+                        car.update_camera(dt, (look, 0.0), k(KeyCode::KeyB));
+                    }
                     if let Some(cc) = &mut self.crash_cam {
                         cc.t += dt;
                         let (yaw, pitch, dist) = crash_cam_pose(cc);
@@ -1174,6 +1241,7 @@ impl ApplicationHandler for App {
                         self.orbit.dist = dist;
                         if cc.t >= CRASH_CAM_SECS {
                             self.crash_cam = None;
+                            car.camera.snap_to_car();
                             self.orbit.pitch = 15.0;
                             self.orbit.dist = 9.0;
                         }
@@ -1522,7 +1590,18 @@ fn main() -> Result<()> {
         orbit.near = 0.3;
         orbit.far = cli.draw_distance * 2.0 + 200.0;
         fly = None;
+        let camera_params = load_camera(inst, &cli.vehicle).map_or_else(
+            || {
+                tracing::warn!("no chase-camera record for {}; using placeholder tuning", cli.vehicle);
+                bp_camera::ChaseParams::placeholder()
+            },
+            |v| bp_camera::ChaseParams::from_record(&v),
+        );
         drop = Some(DropCar {
+            camera: bp_camera::ChaseCamera::new(camera_params),
+            cam_pose: None,
+            time_in_air: 0.0,
+            seen_impact_step: u64::MAX,
             body,
             wheel_model,
             wheel_file,

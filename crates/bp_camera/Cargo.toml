@@ -1,0 +1,7 @@
+[package]
+name = "bp_camera"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+glam.workspace = true

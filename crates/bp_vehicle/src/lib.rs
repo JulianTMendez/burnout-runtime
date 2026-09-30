@@ -468,6 +468,23 @@ impl Handling {
     }
 }
 
+/// Class key of the chase-camera tuning record ("cameraexternalbehaviour").
+pub const CLASS_CAMERA_EXTERNAL: u64 = 0xE9ED_A3B8_C4EA_3C84;
+
+/// The seventeen chase-camera floats (byte offsets 0x00..0x40 in steps of four), or None when the
+/// vault has no such record or the values are implausible.
+pub fn parse_camera_external(vault_main: &[u8]) -> Option<[f32; 17]> {
+    let v = attrib_sys::Vault::parse(vault_main).ok()?;
+    let c = v.find_class(CLASS_CAMERA_EXTERNAL)?;
+    let d = v.layout(c, 0x44)?;
+    let mut out = [0.0f32; 17];
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = f32::from_le_bytes(d.get(i * 4..i * 4 + 4)?.try_into().ok()?);
+    }
+    // pivot length and FOV must be sane
+    ((0.5..30.0).contains(&out[0x24 / 4]) && (20.0..170.0).contains(&out[0x30 / 4])).then_some(out)
+}
+
 /// Read a vehicle's handling from its attribute vault (resource type 0x1C in `VEH_*_AT.BIN`).
 pub fn parse_handling(vault_main: &[u8]) -> Option<Handling> {
     let v = attrib_sys::Vault::parse(vault_main).ok()?;
