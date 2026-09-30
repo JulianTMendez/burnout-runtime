@@ -12,6 +12,7 @@ Confidence: CONFIRMED (validated on real data) / STRONG / LIKELY / UNKNOWN.
 | Renderable / Model / VertexDescriptor | STRONG structure, vertex stride rule UNKNOWN (heuristic) | `formats/model.md` |
 | Material / TextureState import structure | STRONG; slot meaning and constants UNKNOWN | `formats/material.md` |
 | Vehicle ids, vehicle list, wheels | STRONG (ids, wheel names), LIKELY (placement) | `formats/vehicle.md` |
+| World instance list (0x23), track units | LIKELY, verified visually | `formats/world.md` |
 | Mip padding rule, vertex/index layouts, material params, world placement, collision, vehicle attributes | UNKNOWN | blocks located, contents not decoded |
 
 Reference sources to consult (priority per brief): PC executable; existing community BundleV2 tools (Bundle Manager); public Burnout modding docs; runtime observation. Record evidence per item in `research/<area>/`.
