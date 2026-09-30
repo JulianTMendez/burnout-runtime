@@ -280,10 +280,11 @@ impl DropCar {
             if trace.len() < 200_000 {
                 let (p, q, v, w) = (sim.pos, sim.rot, sim.lin_vel, sim.ang_vel);
                 trace.push(format!(
-                    "{},{:.5},{:.5},{:.5},{:.6},{:.6},{:.6},{:.6},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{:.4},{:.4},{:.4},{:.4},{:.4},{},{:.1},{:.4}",
+                    "{},{:.5},{:.5},{:.5},{:.6},{:.6},{:.6},{:.6},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{:.4},{:.4},{:.4},{:.4},{:.4},{},{:.1},{:.4},{},{}",
                     sim.steps, p.x, p.y, p.z, q.x, q.y, q.z, q.w, v.x, v.y, v.z, w.x, w.y, w.z,
                     sim.state[0].compression, sim.state[1].compression, sim.state[2].compression, sim.state[3].compression,
-                    sim.forward_speed(), sim.gear, sim.rpm, sim.steer_angle
+                    sim.forward_speed(), sim.gear, sim.rpm, sim.steer_angle,
+                    sim.crash_model.as_ref().map_or(0, |m| m.impact_count), sim.crash_model.as_ref().is_some_and(|m| m.crashed) as u8
                 ));
             }
         }
@@ -774,8 +775,9 @@ impl App {
             };
             {
                 let boost = if c.sim.boost_button { "BOOST  " } else { "" };
+                let crash = c.sim.crash_model.as_ref().map_or(String::new(), |m| format!("{}{} hits  ", if m.crashed { "CRASHED  " } else { "" }, m.impact_count));
                 let drift = c.sim.drift_model.as_ref().filter(|d| d.state.is_drifting()).map_or(String::new(), |d| format!("  DRIFT {:?} scale {:.2}", d.state.dir, d.state.drift_scale));
-                format!("  {:.0} km/h  gear {g}  {:.0} rpm{drift}  {boost}(WASD drive, Space handbrake, Shift boost, H chase cam)", c.sim.forward_speed() * 3.6, c.sim.rpm)
+                format!("  {:.0} km/h  gear {g}  {:.0} rpm{drift}  {boost}{crash}(WASD drive, Space handbrake, Shift boost, H chase cam)", c.sim.forward_speed() * 3.6, c.sim.rpm)
             }
         });
         format!(
@@ -1297,6 +1299,21 @@ fn main() -> Result<()> {
             sim.inputs = vehicle_sim::Inputs { throttle: cli.auto_throttle, brake: cli.auto_brake, steer: cli.auto_steer, handbrake: false };
         }
         let com_h = sim.rest_com_height();
+        {
+            // Body box from the wheel layout: track + tyre width, wheelbase + overhangs, a
+            // chassis bottom 0.3 m above the road and a roof about 1.3 m above it (placeholders).
+            let half_w = sim.wheels.iter().map(|w| w.hub.x.abs()).fold(0.0, f32::max) + 0.15;
+            let half_l = sim.wheels.iter().map(|w| w.hub.z.abs()).fold(0.0, f32::max) + 0.75;
+            let shape = vehicle_sim::crash::BodyShape {
+                lo: Vec3::new(-half_w, 0.3 - com_h, -half_l),
+                hi: Vec3::new(half_w, 1.3 - com_h, half_l),
+            };
+            let crash_speed = handling.as_ref().ok().and_then(|h| h.crash_speed_mph()).map(|mph| mph * 0.44704);
+            sim.crash_model = Some(vehicle_sim::crash::CrashModel::new(
+                shape,
+                vehicle_sim::crash::CrashParams { crash_speed_mps: crash_speed, ..vehicle_sim::crash::CrashParams::placeholder() },
+            ));
+        }
         sim.pos = Vec3::new(x, hit.point[1] + com_h + cli.drop_height, z);
         sim.rot = glam::Quat::from_rotation_y(cli.car_heading.to_radians());
         tracing::info!("car dropped from {:.1} m above the road, rest CoM height {com_h:.3} m", cli.drop_height);
@@ -1377,7 +1394,7 @@ fn main() -> Result<()> {
         let Some(car) = &mut app.drop else { bail!("--dump-vehicle needs --drop-car") };
         let n = if app.cli.sim_steps > 0 { app.cli.sim_steps } else { 600 };
         car.step(n);
-        let mut out = String::from("step,px,py,pz,qx,qy,qz,qw,vx,vy,vz,wx,wy,wz,comp0,comp1,comp2,comp3,fwd_speed,gear,rpm,steer\n");
+        let mut out = String::from("step,px,py,pz,qx,qy,qz,qw,vx,vy,vz,wx,wy,wz,comp0,comp1,comp2,comp3,fwd_speed,gear,rpm,steer,impacts,crashed\n");
         for l in &car.trace {
             out.push_str(l);
             out.push('\n');

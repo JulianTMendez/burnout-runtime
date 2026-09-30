@@ -447,6 +447,11 @@ pub struct BoostHandling {
 }
 
 impl Handling {
+    /// `CrashSpeedMPS` from the collision record (lane 0; the data holds mph despite the name).
+    pub fn crash_speed_mph(&self) -> Option<f32> {
+        self.collision.at_offset(0)
+    }
+
     /// Boost parameters, or None if a field is missing.
     pub fn boost_params(&self) -> Option<BoostHandling> {
         let d = |n: &str| self.boost.get(n);

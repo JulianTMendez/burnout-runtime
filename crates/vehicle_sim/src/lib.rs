@@ -13,6 +13,7 @@
 //! Coordinates: y up, x = up x forward, z forward. The body origin is the centre of mass.
 
 pub mod boost;
+pub mod crash;
 pub mod drift;
 
 use boost::{BoostContext, BoostParams, BoostState};
@@ -280,6 +281,8 @@ pub struct Sim {
     /// Boost behaviour; driven by `boost_button`.
     pub boost_model: Option<BoostModel>,
     pub boost_button: bool,
+    /// Body-vs-world contacts and crash detection; off when None (wheels only).
+    pub crash_model: Option<crash::CrashModel>,
     /// Average ground normal under the wheels last step (world up when airborne).
     ground_normal: Vec3,
     pub inputs: Inputs,
@@ -307,6 +310,7 @@ impl Sim {
             drift_model: None,
             boost_model: None,
             boost_button: false,
+            crash_model: None,
             ground_normal: Vec3::Y,
             inputs: Inputs::default(),
             gear: 1,
@@ -656,6 +660,10 @@ impl Sim {
         self.pos += self.lin_vel * dt;
         let dq = Quat::from_scaled_axis(self.ang_vel * dt);
         self.rot = (dq * self.rot).normalize();
+        if let Some(mut cm) = self.crash_model.take() {
+            cm.resolve(p.mass, p.inertia, self.steps, &mut self.pos, self.rot, &mut self.lin_vel, &mut self.ang_vel, ground);
+            self.crash_model = Some(cm);
+        }
         self.steps += 1;
     }
 }
@@ -1109,5 +1117,93 @@ mod tests {
         st.update(&p, &c(0.6), false, arm);
         st.update(&p, &c(1.0 / 60.0), true, arm);
         assert!(st.in_kick, "kick should re-arm after the cooldown");
+    }
+
+    /// Ground at y = 0 plus a wall: plane z = wall_z facing -z, optionally only for x > wall_min_x.
+    fn world_with_wall(wall_z: f32, wall_min_x: f32) -> impl Fn([f32; 3], [f32; 3], f32) -> Option<GroundHit> {
+        move |o, d, max| {
+            let mut best: Option<GroundHit> = None;
+            if d[1] < -1e-6 {
+                let t = -o[1] / d[1];
+                if t >= 0.0 && t <= max {
+                    best = Some((t, [0.0, 1.0, 0.0]));
+                }
+            }
+            if d[2] > 1e-6 {
+                let t = (wall_z - o[2]) / d[2];
+                let x = o[0] + d[0] * t;
+                if t >= 0.0 && t <= max && x >= wall_min_x && best.is_none_or(|b| t < b.0) {
+                    best = Some((t, [0.0, 0.0, -1.0]));
+                }
+            }
+            best
+        }
+    }
+
+    fn crashable(speed: f32) -> Sim {
+        let mut s = at_speed(speed);
+        s.crash_model = Some(crash::CrashModel::new(
+            crash::BodyShape { lo: Vec3::new(-0.9, -0.5, -2.2), hi: Vec3::new(0.9, 0.49, 2.2) },
+            crash::CrashParams { crash_speed_mps: Some(25.0), ..crash::CrashParams::placeholder() },
+        ));
+        s
+    }
+
+    fn drive_into_wall(s: &mut Sim, wall_z: f32, min_x: f32, secs: f32) -> f32 {
+        let g = world_with_wall(wall_z, min_x);
+        s.inputs = Inputs::default();
+        let mut max_z: f32 = f32::MIN;
+        for _ in 0..(secs * 60.0) as usize {
+            s.step(1.0 / 60.0, &g);
+            assert!(s.pos.is_finite() && s.lin_vel.is_finite() && s.ang_vel.is_finite(), "blew up");
+            max_z = max_z.max(s.pos.z + 2.2);
+        }
+        max_z
+    }
+
+    #[test]
+    fn head_on_wall_stops_the_car_and_does_not_tunnel() {
+        let mut s = crashable(30.0);
+        let wall = s.pos.z + 25.0;
+        let front_reach = drive_into_wall(&mut s, wall, -100.0, 4.0);
+        let cm = s.crash_model.as_ref().unwrap();
+        eprintln!("head-on: max nose z past wall {:.3} m, impacts {}, crashed {}, final speed {:.2}, last {:?}", front_reach - wall, cm.impact_count, cm.crashed, s.lin_vel.length(), cm.last_impact);
+        assert!(front_reach - wall < 0.6, "nose went {:.2} m into the wall", front_reach - wall);
+        assert!(cm.impact_count >= 1);
+        assert!(cm.crashed, "30 m/s into a wall should exceed the 25 m/s crash speed: {:?}", cm.last_impact);
+        assert!(s.lin_vel.length() < 8.0, "still moving at {} m/s", s.lin_vel.length());
+        assert!(s.pos.z + 2.2 < wall + 0.6);
+    }
+
+    #[test]
+    fn offset_impact_spins_the_car() {
+        let mut s = crashable(25.0);
+        let wall = s.pos.z + 20.0;
+        // wall only on the left half (x > 0): the car's left corner hits, the right side is free
+        drive_into_wall(&mut s, wall, 0.2, 2.0);
+        let yaw_rate = s.ang_vel.y;
+        eprintln!("offset hit: yaw rate {yaw_rate:.2} rad/s, speed {:.1}", s.lin_vel.length());
+        assert!(s.crash_model.as_ref().unwrap().impact_count >= 1);
+        assert!(yaw_rate.abs() > 0.3 || s.rot.to_euler(glam::EulerRot::YXZ).0.abs() > 0.3, "no rotation from an offset hit");
+    }
+
+    #[test]
+    fn crash_flag_needs_enough_closing_speed() {
+        let mut slow = crashable(12.0);
+        let wall = slow.pos.z + 15.0;
+        drive_into_wall(&mut slow, wall, -100.0, 3.0);
+        let cm = slow.crash_model.as_ref().unwrap();
+        assert!(cm.impact_count >= 1 && !cm.crashed, "12 m/s should bump, not crash: {:?}", cm.last_impact);
+    }
+
+    #[test]
+    fn crash_response_is_deterministic() {
+        let run = || {
+            let mut s = crashable(28.0);
+            let wall = s.pos.z + 22.0;
+            drive_into_wall(&mut s, wall, 0.0, 3.0);
+            (s.pos, s.rot, s.lin_vel)
+        };
+        assert_eq!(run(), run());
     }
 }
