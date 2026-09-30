@@ -182,6 +182,25 @@ fn wheel_parts(inst: &Install, vehicle: &str) -> Result<Vec<Placed>> {
         .collect())
 }
 
+fn tyre_params(t: bp_vehicle::Tyre) -> vehicle_sim::TyreParams {
+    let curve = |c: bp_vehicle::GripCurve| vehicle_sim::GripCurve {
+        peak_slip: c.peak_slip,
+        floor_slip: c.floor_slip,
+        peak: c.peak_coefficient,
+        fall: c.fall_coefficient,
+    };
+    vehicle_sim::TyreParams {
+        static_mu: t.static_friction,
+        dynamic_mu: t.dynamic_friction,
+        adhesive_limit: t.adhesive_limit,
+        long_force_bias: t.long_force_bias,
+        long: curve(t.long),
+        lat: curve(t.lat),
+        drift_peak_slip: t.drift_peak_slip,
+        wheel_mass: t.wheel_mass,
+    }
+}
+
 /// The vehicle's handling data from its attribute vault (`VEH_<id>_AT.BIN`, resource type 0x1C).
 fn load_handling(inst: &Install, vehicle: &str) -> Result<bp_vehicle::Handling> {
     let id = vehicle.strip_prefix("VEH_").and_then(|v| v.strip_suffix("_GR.BIN")).context("unexpected vehicle file name")?;
@@ -1042,6 +1061,12 @@ fn main() -> Result<()> {
                 vehicle_sim::Params::placeholder()
             }
         };
+        let mut params = params;
+        if let Ok(h) = &handling {
+            // body-roll record: heights (relative to the centre of mass) at which tyre forces act
+            params.long_force_height = h.bodyroll.get("WheelLongForceHeightOffset").unwrap_or(params.long_force_height);
+            params.lat_force_height = h.bodyroll.get("WheelLatForceHeightOffset").unwrap_or(params.lat_force_height);
+        }
         let mut sim = vehicle_sim::Sim::new(params, wheels, Vec3::ZERO);
         if let Ok(h) = &handling {
             let e = &h.engine;
@@ -1057,18 +1082,22 @@ fn main() -> Result<()> {
                     low_end_torque_factor: e.low_end_torque_factor,
                     differential: e.differential,
                     idle_rpm: 1000.0,
+                    fly_wheel_inertia: e.fly_wheel_inertia,
                 },
-                // steering record (LIKELY): [2] speed for the reduced angle (mph assumed), [3] max angle deg, [5] reduced angle deg
-                steering: vehicle_sim::SteeringParams {
-                    max_angle: h.steering[3].to_radians(),
-                    min_angle: h.steering[5].to_radians(),
-                    speed_for_min: h.steering[2] * 0.44704,
+                // steering fields are named in the schema; units (degrees, mph) are LIKELY, not verified
+                steering: h.steering_params().map_or_else(vehicle_sim::SteeringParams::placeholder, |s| vehicle_sim::SteeringParams {
+                    max_angle: s.max_angle.to_radians(),
+                    min_angle: s.min_angle.to_radians(),
+                    speed_for_max: s.speed_for_max_angle * 0.44704,
+                    speed_for_min: s.speed_for_min_angle * 0.44704,
                     rate: 5.0,
-                },
+                }),
+                front_tyre: h.front_tyre().map_or_else(vehicle_sim::TyreParams::placeholder_front, tyre_params),
+                rear_tyre: h.rear_tyre().map_or_else(vehicle_sim::TyreParams::placeholder_rear, tyre_params),
             });
             tracing::info!(
-                "handling: mass {} kg, engine {} Nm / {} rpm, gears {:?}, diff {}, steer {:.0} deg -> {:.0} deg",
-                h.mass, e.max_torque, e.max_rpm, e.gear_ratios, e.differential, h.steering[3], h.steering[5]
+                "handling: mass {} kg, engine {} Nm / {} rpm, gears {:?}, diff {}, steering {:?}",
+                h.mass, e.max_torque, e.max_rpm, e.gear_ratios, e.differential, h.steering_params()
             );
         }
         if cli.screenshot.is_some() || cli.dump_vehicle.is_some() {

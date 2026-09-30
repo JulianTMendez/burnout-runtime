@@ -1,5 +1,8 @@
 //! Vehicle-level data: vehicle ids, the vehicle list (type 0x10005), wheel
-//! selection and wheel hub positions. Evidence: research/formats/vehicle.md.
+//! selection and placement, and per-vehicle handling records. Evidence:
+//! research/formats/vehicle.md and research/formats/attribsys.md.
+
+pub mod schema;
 
 /// Decode a 64-bit vehicle id. STRONG: 450/450 vehicle-list ids decode to the
 /// name of an existing `VEH_<name>_GR.BIN`.
@@ -107,21 +110,46 @@ pub fn wheel_placements(at_main: &[u8]) -> Option<[WheelPlacement; 4]> {
 /// Class key of the per-vehicle handling hub (hash of "physicsvehiclehandling").
 pub const CLASS_HANDLING: u64 = 0x9661_2139_7B50_2EED;
 
-/// Sizes in bytes of the packed layout of each sub-record (from the class definitions).
-const SIZES: [(&str, usize); 8] = [
-    ("suspension", 0x34),
-    ("steering", 0x38),
-    ("engine", 0x90),
-    ("drift", 0xA0),
-    ("collision", 0x10),
-    ("boost", 0x40),
-    ("bodyroll", 0x28),
-    ("base", 0x140),
-];
+/// One packed attribute record with named float fields (names and offsets from `schema`).
+#[derive(Debug, Clone)]
+pub struct Record {
+    fields: &'static [schema::Field],
+    data: Vec<u8>,
+}
+
+impl Record {
+    fn new(fields: &'static [schema::Field], data: &[u8]) -> Record {
+        Record { fields, data: data.to_vec() }
+    }
+
+    fn at(&self, off: usize) -> Option<f32> {
+        self.data.get(off..off + 4).map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+    }
+
+    /// A single float field by name, e.g. `"DrivingMass"`.
+    pub fn get(&self, name: &str) -> Option<f32> {
+        let (_, off, size) = self.fields.iter().find(|(n, ..)| *n == name)?;
+        (*size == 4).then(|| self.at(*off)).flatten()
+    }
+
+    /// A 16-byte vector field (x, y, z; the fourth lane is ignored).
+    pub fn vec3(&self, name: &str) -> Option<[f32; 3]> {
+        let (_, off, size) = self.fields.iter().find(|(n, ..)| *n == name)?;
+        (*size == 16).then(|| Some([self.at(*off)?, self.at(off + 4)?, self.at(off + 8)?])).flatten()
+    }
+
+    /// Every field as (name, values) in offset order; names starting with `UNKNOWN_` are unrecovered.
+    pub fn iter(&self) -> impl Iterator<Item = (&'static str, Vec<f32>)> + '_ {
+        self.fields.iter().map(|(n, off, size)| (*n, (0..size / 4).filter_map(|k| self.at(off + k * 4)).collect()))
+    }
+
+    pub fn raw(&self) -> &[u8] {
+        &self.data
+    }
+}
 
 /// Engine and gearbox tuning. Layout CONFIRMED: byte offsets are documented for the game's
-/// own loader and the decoded values are physically consistent on all 451 cars (max RPM
-/// 3450..12000, differential 2.1..6.0, reverse ratio negative then decreasing forward ratios).
+/// own loader and match the schema; decoded values are physically consistent on all 451 cars.
 /// Gear slot 0 is REVERSE, slots 1..5 are first..fifth.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Engine {
@@ -183,28 +211,130 @@ impl Engine {
     }
 }
 
-/// Per-vehicle handling record. Only `engine` and `mass` are decoded with confidence;
-/// everything else is exposed as raw floats in class-layout order (field names UNKNOWN).
+/// Tyre grip curve: the friction coefficient as a function of slip. Piecewise linear:
+/// rises from 0 to `peak_coefficient` at |slip| = `peak_slip`, falls linearly to
+/// `fall_coefficient` at |slip| = `floor_slip`, then stays there; odd in the slip.
+/// (Behaviour documented for the game's evaluator; STRONG.)
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GripCurve {
+    pub peak_slip: f32,
+    pub floor_slip: f32,
+    pub peak_coefficient: f32,
+    pub fall_coefficient: f32,
+}
+
+impl GripCurve {
+    pub fn coefficient(&self, slip: f32) -> f32 {
+        let a = slip.abs();
+        let c = if a <= self.peak_slip {
+            if self.peak_slip != 0.0 { self.peak_coefficient * a / self.peak_slip } else { self.peak_coefficient }
+        } else if a <= self.floor_slip {
+            let span = self.floor_slip - self.peak_slip;
+            let t = if span != 0.0 { (a - self.peak_slip) / span } else { 0.0 };
+            self.peak_coefficient + (self.fall_coefficient - self.peak_coefficient) * t
+        } else {
+            self.fall_coefficient
+        };
+        if slip >= 0.0 { c } else { -c }
+    }
+}
+
+/// One axle's tyre tuning (from the `Front*` / `Rear*` fields of the base record).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Tyre {
+    pub static_friction: f32,
+    pub dynamic_friction: f32,
+    pub adhesive_limit: f32,
+    pub long_force_bias: f32,
+    pub long: GripCurve,
+    pub lat: GripCurve,
+    /// Drift peak slip ratio: the lateral curve used while drifting has this peak slip and
+    /// shares the rest of `lat`.
+    pub drift_peak_slip: f32,
+    pub wheel_mass: f32,
+}
+
+impl Tyre {
+    pub fn drift_lat(&self) -> GripCurve {
+        GripCurve { peak_slip: self.drift_peak_slip, ..self.lat }
+    }
+}
+
+/// Steering tuning: the wheel angle is `max_angle` up to `speed_for_max_angle`, falling to
+/// `min_angle` at `speed_for_min_angle` (speeds in mph and angles in degrees: units LIKELY,
+/// not verified).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Steering {
+    pub time_for_lock: f32,
+    pub straight_reaction_bias: f32,
+    pub speed_for_max_angle: f32,
+    pub speed_for_min_angle: f32,
+    pub max_angle: f32,
+    pub min_angle: f32,
+}
+
+/// Per-vehicle handling record: every sub-record with named fields, plus typed views.
 #[derive(Debug, Clone)]
 pub struct Handling {
     pub engine: Engine,
-    /// Base-record byte 0x104. LIKELY: 380..15000 across the roster, median 1587.
+    pub steering: Record,
+    pub suspension: Record,
+    pub drift: Record,
+    pub collision: Record,
+    pub boost: Record,
+    pub bodyroll: Record,
+    /// Wheel positions, mass, drag, downforce, and the front / rear tyre blocks.
+    pub base: Record,
+    /// `DrivingMass` (kg). CONFIRMED by name: it sits at base byte 0x104.
     pub mass: f32,
-    /// Base-record byte 0xA8. UNCONFIRMED guess for the top speed (70..201, unit unknown).
-    pub top_speed_guess: f32,
-    pub suspension: Vec<f32>,
-    pub steering: Vec<f32>,
-    pub drift: Vec<f32>,
-    pub collision: Vec<f32>,
-    pub boost: Vec<f32>,
-    pub bodyroll: Vec<f32>,
-    /// Base record: wheel/tyre/grip/drag tuning. Front tyre block bytes 0x64..0x9C and
-    /// rear tyre block 0xCC..0x104 (14 floats each) by inspection.
-    pub base: Vec<f32>,
+    /// `MaxSpeed` (base byte 0xA8), unit unknown (mph is plausible: 70..201).
+    pub max_speed: f32,
 }
 
-fn floats(b: &[u8]) -> Vec<f32> {
-    b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()
+impl Handling {
+    fn tyre(&self, prefix: &str) -> Option<Tyre> {
+        let g = |n: &str| self.base.get(&format!("{prefix}{n}"));
+        Some(Tyre {
+            static_friction: g("TireStaticFrictionCoefficient")?,
+            dynamic_friction: g("TireDynamicFrictionCoefficient")?,
+            adhesive_limit: g("TireAdhesiveLimit")?,
+            long_force_bias: g("TireLongForceBias")?,
+            long: GripCurve {
+                peak_slip: g("LongGripCurvePeakSlipRatio")?,
+                floor_slip: g("LongGripCurveFloorSlipRatio")?,
+                peak_coefficient: g("LongGripCurvePeakCoefficient")?,
+                fall_coefficient: g("LongGripCurveFallCoefficient")?,
+            },
+            lat: GripCurve {
+                peak_slip: g("LatGripCurvePeakSlipRatio")?,
+                floor_slip: g("LatGripCurveFloorSlipRatio")?,
+                peak_coefficient: g("LatGripCurvePeakCoefficient")?,
+                fall_coefficient: g("LatGripCurveFallCoefficient")?,
+            },
+            drift_peak_slip: g("LatGripCurveDriftPeakSlipRatio")?,
+            wheel_mass: g("WheelMass")?,
+        })
+    }
+
+    pub fn front_tyre(&self) -> Option<Tyre> {
+        self.tyre("Front")
+    }
+
+    pub fn rear_tyre(&self) -> Option<Tyre> {
+        self.tyre("Rear")
+    }
+
+    pub fn steering_params(&self) -> Option<Steering> {
+        let g = |n: &str| self.steering.get(n);
+        Some(Steering {
+            time_for_lock: g("TimeForLock")?,
+            straight_reaction_bias: g("StraightReactionBias")?,
+            speed_for_max_angle: g("SpeedForMaxAngle")?,
+            speed_for_min_angle: g("SpeedForMinAngle")?,
+            max_angle: g("MaxAngle")?,
+            min_angle: g("MinAngle")?,
+        })
+    }
 }
 
 /// Read a vehicle's handling from its attribute vault (resource type 0x1C in `VEH_*_AT.BIN`).
@@ -214,23 +344,36 @@ pub fn parse_handling(vault_main: &[u8]) -> Option<Handling> {
     let hub_data = v.layout(hub, 0xC0)?;
     // RefSpec { u64 class, u64 collection key, u32 ptr, u32 pad } x 8, in class order:
     // suspension, steering, engine, drift, collision, boost, bodyroll, base.
-    let mut recs: Vec<Vec<u8>> = Vec::new();
-    for (i, (_, size)) in SIZES.iter().enumerate() {
+    let sizes = [
+        schema::SUSPENSION_SIZE,
+        schema::STEERING_SIZE,
+        schema::ENGINE_SIZE,
+        schema::DRIFT_SIZE,
+        schema::COLLISION_SIZE,
+        schema::BOOST_SIZE,
+        schema::BODYROLL_SIZE,
+        schema::BASE_SIZE,
+    ];
+    let tables = [schema::SUSPENSION, schema::STEERING, schema::ENGINE, schema::DRIFT, schema::COLLISION, schema::BOOST, schema::BODYROLL, schema::BASE];
+    let mut recs: Vec<Record> = Vec::new();
+    for i in 0..8 {
         let key = u64::from_le_bytes(hub_data.get(i * 24 + 8..i * 24 + 16)?.try_into().ok()?);
         let c = v.find(key)?;
-        recs.push(v.layout(c, *size)?.to_vec());
+        recs.push(Record::new(tables[i], v.layout(c, sizes[i])?));
     }
-    let base = floats(&recs[7]);
+    let mut it = recs.into_iter();
+    let (suspension, steering, engine_rec, drift, collision, boost, bodyroll, base) =
+        (it.next()?, it.next()?, it.next()?, it.next()?, it.next()?, it.next()?, it.next()?, it.next()?);
     Some(Handling {
-        engine: Engine::from_layout(&recs[2])?,
-        mass: *base.get(0x104 / 4)?,
-        top_speed_guess: *base.get(0xA8 / 4)?,
-        suspension: floats(&recs[0]),
-        steering: floats(&recs[1]),
-        drift: floats(&recs[3]),
-        collision: floats(&recs[4]),
-        boost: floats(&recs[5]),
-        bodyroll: floats(&recs[6]),
+        engine: Engine::from_layout(engine_rec.raw())?,
+        mass: base.get("DrivingMass")?,
+        max_speed: base.get("MaxSpeed")?,
+        steering,
+        suspension,
+        drift,
+        collision,
+        boost,
+        bodyroll,
         base,
     })
 }
@@ -295,5 +438,34 @@ mod tests {
         assert!(peak > 400.0 && peak < 500.0, "{peak}");
         assert_eq!(e.torque_at(8800.0), 0.0);
         assert!(Engine::from_layout(&b[..0x80]).is_none());
+    }
+
+    #[test]
+    fn grip_curve_is_piecewise_linear_and_odd() {
+        // CARBB1GT rear lateral curve: peak slip 0.4 -> coefficient 1.8, floor slip 3 -> 1.3
+        let c = GripCurve { peak_slip: 0.4, floor_slip: 3.0, peak_coefficient: 1.8, fall_coefficient: 1.3 };
+        assert_eq!(c.coefficient(0.0), 0.0);
+        assert!((c.coefficient(0.2) - 0.9).abs() < 1e-6); // halfway up the rise
+        assert!((c.coefficient(0.4) - 1.8).abs() < 1e-6);
+        assert!((c.coefficient(1.7) - 1.55).abs() < 1e-5); // halfway down the fall
+        assert!((c.coefficient(3.0) - 1.3).abs() < 1e-6);
+        assert_eq!(c.coefficient(10.0), 1.3);
+        assert_eq!(c.coefficient(-0.2), -c.coefficient(0.2));
+    }
+
+    #[test]
+    fn record_named_access() {
+        let mut data = vec![0u8; schema::STEERING_SIZE];
+        let put = |d: &mut Vec<u8>, o: usize, v: f32| d[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        put(&mut data, 0x14, 12.0); // MaxAngle
+        put(&mut data, 0x10, 1.2); // MinAngle
+        let r = Record::new(schema::STEERING, &data);
+        assert_eq!(r.get("MaxAngle"), Some(12.0));
+        assert_eq!(r.get("MinAngle"), Some(1.2));
+        assert_eq!(r.get("NoSuchField"), None);
+        assert!(r.iter().any(|(n, _)| n == "SpeedForMaxAngle"));
+        // vectors are not floats and vice versa
+        let e = Record::new(schema::ENGINE, &vec![0u8; schema::ENGINE_SIZE]);
+        assert!(e.get("GearRatios1").is_none() && e.vec3("GearRatios1").is_some());
     }
 }

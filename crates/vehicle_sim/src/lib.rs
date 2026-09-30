@@ -1,10 +1,12 @@
 //! Vehicle rigid-body simulation: raycast suspension, a game-data-driven drivetrain,
-//! steering and friction-limited tyre forces (Milestone H scope: the car drives).
+//! steering and a slip-based tyre model (Milestone H scope: the car drives).
 //!
 //! What comes from the game's data: engine torque curve, gear ratios, shift RPMs,
-//! differential, transmission efficiency, mass, maximum steering angle. Everything else
-//! (spring/damper, tyre friction, drag, brake strength, inertia, steering speed) is a
-//! PLACEHOLDER chosen to give a plausible car; none of it is measured from the original
+//! differential, transmission efficiency, mass, steering angles, the front and rear tyre
+//! records (grip curves, friction coefficients, adhesive limit) and the heights at which
+//! tyre forces act on the body. Everything else (spring/damper, drag, brake strength,
+//! inertia, steering speed) is a PLACEHOLDER chosen to give a plausible car; none of it
+//! is measured from the original
 //! (see research/vehicle/sim_params.md). The step is deterministic for a given fixed `dt`,
 //! input sequence and ground function.
 //!
@@ -40,8 +42,14 @@ pub struct Params {
     pub drag: f32,
     /// Rolling resistance as a fraction of the normal force. Placeholder.
     pub rolling: f32,
-    /// Peak braking as a fraction of the friction limit at the wheels. Placeholder.
+    /// Peak braking as a fraction of the friction limit (parked-car hold path). Placeholder.
     pub brake_strength: f32,
+    /// Peak brake torque per wheel, in g of deceleration if grip allowed it. Placeholder.
+    pub brake_g: f32,
+    /// Heights (body y, relative to the centre of mass) at which longitudinal / lateral tyre
+    /// forces act on the body: `WheelLongForceHeightOffset` / `WheelLatForceHeightOffset`.
+    pub long_force_height: f32,
+    pub lat_force_height: f32,
 }
 
 impl Params {
@@ -65,6 +73,9 @@ impl Params {
             drag: 0.42,
             rolling: 0.015,
             brake_strength: 0.9,
+            brake_g: 1.1,
+            long_force_height: -0.2,
+            lat_force_height: -0.055,
         }
     }
 }
@@ -82,6 +93,9 @@ pub struct EngineParams {
     pub low_end_torque_factor: f32,
     pub differential: f32,
     pub idle_rpm: f32,
+    /// Engine flywheel inertia (game data `FlyWheelInertia`); reflected to the driven wheels
+    /// through the gearing as `inertia * ratio^2`.
+    pub fly_wheel_inertia: f32,
 }
 
 impl EngineParams {
@@ -99,12 +113,76 @@ impl EngineParams {
     }
 }
 
+/// Piecewise-linear grip curve (see `bp_vehicle::GripCurve`): 0 -> peak at `peak_slip`, falling to
+/// `fall` at `floor_slip`, flat beyond; odd in the slip.
+#[derive(Debug, Clone, Copy)]
+pub struct GripCurve {
+    pub peak_slip: f32,
+    pub floor_slip: f32,
+    pub peak: f32,
+    pub fall: f32,
+}
+
+impl GripCurve {
+    pub fn coef(&self, slip: f32) -> f32 {
+        let a = slip.abs();
+        let c = if a <= self.peak_slip {
+            if self.peak_slip != 0.0 { self.peak * a / self.peak_slip } else { self.peak }
+        } else if a <= self.floor_slip {
+            let span = self.floor_slip - self.peak_slip;
+            self.peak + (self.fall - self.peak) * if span != 0.0 { (a - self.peak_slip) / span } else { 0.0 }
+        } else {
+            self.fall
+        };
+        if slip >= 0.0 { c } else { -c }
+    }
+}
+
+/// One axle's tyres (game data: `Front*` / `Rear*` fields of the base record).
+#[derive(Debug, Clone, Copy)]
+pub struct TyreParams {
+    pub static_mu: f32,
+    pub dynamic_mu: f32,
+    pub adhesive_limit: f32,
+    pub long_force_bias: f32,
+    pub long: GripCurve,
+    pub lat: GripCurve,
+    /// Lateral curve while drifting: same as `lat` with this peak slip (drift model not built yet).
+    pub drift_peak_slip: f32,
+    pub wheel_mass: f32,
+}
+
+impl TyreParams {
+    /// CARBB1GT-like values, for tests.
+    pub fn placeholder_front() -> Self {
+        TyreParams {
+            static_mu: 3.1,
+            dynamic_mu: 3.1,
+            adhesive_limit: 27000.0,
+            long_force_bias: 0.0,
+            long: GripCurve { peak_slip: 0.3, floor_slip: 1.5, peak: 2.0, fall: 1.0 },
+            lat: GripCurve { peak_slip: 0.4, floor_slip: 3.0, peak: 2.2, fall: 1.7 },
+            drift_peak_slip: 0.75,
+            wheel_mass: 30.0,
+        }
+    }
+
+    pub fn placeholder_rear() -> Self {
+        TyreParams {
+            long: GripCurve { peak_slip: 0.3, floor_slip: 1.0, peak: 1.5, fall: 0.8 },
+            lat: GripCurve { peak_slip: 0.4, floor_slip: 3.0, peak: 1.8, fall: 1.3 },
+            ..Self::placeholder_front()
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SteeringParams {
-    /// Maximum wheel angle at standstill and at/above `speed_for_min`, radians.
+    /// Wheel angle up to `speed_for_max`, and the reduced angle at/above `speed_for_min`, radians.
     pub max_angle: f32,
     pub min_angle: f32,
-    /// Speed (m/s) at which the angle has fallen to `min_angle`.
+    /// Speeds (m/s) bounding the region where the angle falls from `max_angle` to `min_angle`.
+    pub speed_for_max: f32,
     pub speed_for_min: f32,
     /// How fast the wheels turn toward the target, rad/s. Placeholder.
     pub rate: f32,
@@ -112,11 +190,12 @@ pub struct SteeringParams {
 
 impl SteeringParams {
     pub fn placeholder() -> Self {
-        SteeringParams { max_angle: 30f32.to_radians(), min_angle: 12f32.to_radians(), speed_for_min: 70.0, rate: 5.0 }
+        SteeringParams { max_angle: 30f32.to_radians(), min_angle: 12f32.to_radians(), speed_for_max: 10.0, speed_for_min: 70.0, rate: 5.0 }
     }
 
     fn target(&self, input: f32, speed: f32) -> f32 {
-        let f = (speed / self.speed_for_min).clamp(0.0, 1.0);
+        let span = (self.speed_for_min - self.speed_for_max).max(1e-3);
+        let f = ((speed - self.speed_for_max) / span).clamp(0.0, 1.0);
         let angle = self.max_angle + (self.min_angle - self.max_angle) * f;
         -input.clamp(-1.0, 1.0) * angle // positive input = turn right = negative yaw about +y
     }
@@ -154,12 +233,20 @@ pub struct WheelState {
     /// Longitudinal / lateral tyre force last step (N), for the debug overlay and traces.
     pub long_force: f32,
     pub lat_force: f32,
+    /// Wheel spin, rad/s (positive = rolling forward).
+    pub omega: f32,
+    /// Slip ratio last step: (wheel surface speed - road speed) / max(|road speed|, 1).
+    pub slip: f32,
+    /// The friction cone was exceeded: the tyre uses its dynamic coefficient next step.
+    pub adhesion_broken: bool,
 }
 
 #[derive(Debug, Clone)]
 pub struct Drivetrain {
     pub engine: EngineParams,
     pub steering: SteeringParams,
+    pub front_tyre: TyreParams,
+    pub rear_tyre: TyreParams,
 }
 
 #[derive(Debug, Clone)]
@@ -297,35 +384,41 @@ impl Sim {
                     let n = Vec3::from(normal);
                     force += n * f;
                     torque += r.cross(n * f);
-                    self.state[i] = WheelState { length: len, compression, in_contact: true, force: f, long_force: 0.0, lat_force: 0.0 };
+                    let old = self.state[i];
+                    self.state[i] = WheelState { length: len, compression, in_contact: true, force: f, long_force: 0.0, lat_force: 0.0, omega: old.omega, slip: old.slip, adhesion_broken: old.adhesion_broken };
                     contacts.push(Some(Contact { normal: n, f, len, r }));
                 }
                 None => {
                     // Airborne: the wheel droops toward full extension.
                     let len = (prev_len + 1.0 * dt).min(p.travel);
-                    self.state[i] = WheelState { length: len, ..Default::default() };
+                    let old = self.state[i];
+                    self.state[i] = WheelState { length: len, omega: old.omega, ..Default::default() };
                     contacts.push(None);
                 }
             }
         }
 
-        // ---- drivetrain: engine RPM from wheel speed, torque to the driven wheels ---------
+        // ---- drivetrain: engine RPM from the driven wheels' spin, torque per driven wheel ----
         let driven_in_contact = (0..n_wheels).filter(|&i| self.wheels[i].driven && contacts[i].is_some()).count();
-        let mut drive_per_wheel = 0.0;
+        let mut drive_torque = 0.0; // N m at each driven wheel in contact
+        let mut reflected_inertia = 0.0; // engine flywheel inertia seen at each driven wheel, kg m^2
         if let Some(dtn) = &self.drivetrain {
             let e = &dtn.engine;
-            let radius = self.wheels.iter().filter(|w| w.driven).map(|w| w.radius).sum::<f32>() / self.wheels.iter().filter(|w| w.driven).count().max(1) as f32;
             let ratio = e.gear_ratios[self.gear] * e.differential;
-            let wheel_rpm = speed_fwd.abs() / radius.max(0.05) * 60.0 / std::f32::consts::TAU;
-            // The engine turns at least at idle; below the ratio's speed the clutch slips (engine free).
-            let coupled = wheel_rpm * ratio.abs();
+            let driven: Vec<usize> = (0..n_wheels).filter(|&i| self.wheels[i].driven).collect();
+            let omega_mean = driven.iter().map(|&i| self.state[i].omega).sum::<f32>() / driven.len().max(1) as f32;
+            let coupled = omega_mean.abs() * ratio.abs() * 60.0 / std::f32::consts::TAU;
+            // The engine turns at least at idle (clutch slip below it) and is held near the limiter.
             self.rpm = coupled.max(e.idle_rpm).min(e.max_rpm * 1.02);
             if driven_in_contact > 0 && self.inputs.throttle > 0.0 {
                 let t_engine = e.torque_at(self.rpm) * e.torque_scales[self.gear] * self.inputs.throttle.clamp(0.0, 1.0);
-                let f_total = t_engine * ratio * e.efficiency / radius.max(0.05);
-                drive_per_wheel = f_total / driven_in_contact as f32;
+                drive_torque = t_engine * ratio * e.efficiency / driven_in_contact as f32;
             }
+            reflected_inertia = e.fly_wheel_inertia * ratio * ratio / driven.len().max(1) as f32;
         }
+        // Parked: with no driver, or no pedals pressed at walking pace, the car holds its place.
+        let hold = self.drivetrain.is_none()
+            || (self.inputs.throttle < 0.02 && self.inputs.brake < 0.02 && !self.inputs.handbrake && speed_fwd.abs() < 1.5);
 
         // ---- pass 2: tyre forces at each contact patch -------------------------------------
         for (i, c) in contacts.iter().enumerate() {
@@ -337,55 +430,98 @@ impl Sim {
             let yaw = if self.wheels[i].steered { self.steer_angle } else { 0.0 };
             let heading = Quat::from_axis_angle(self.rot * Vec3::Y, yaw) * fwd_body;
             let f_dir = (heading - n * heading.dot(n)).normalize_or_zero();
-            let l_dir = n.cross(f_dir);
-            // Velocity of the patch, predicted one step ahead under gravity (so a parked car holds on slopes).
-            let vc = self.lin_vel + Vec3::new(0.0, -p.gravity, 0.0) * dt + self.ang_vel.cross(rc);
+            let l_dir = n.cross(f_dir).normalize_or_zero();
+            let up = self.rot * Vec3::Y;
+
+            if hold || self.drivetrain.is_none() {
+                // Parked-car hold: cancel the patch velocity (predicted one step ahead under gravity so a
+                // car on a slope stays put), limited by mu * N. The wheel rolls with the road.
+                let vc = self.lin_vel + Vec3::new(0.0, -p.gravity, 0.0) * dt + self.ang_vel.cross(rc);
+                let v_long = vc.dot(f_dir);
+                let v_lat = vc.dot(l_dir);
+                let inv_eff = |dir: Vec3| -> f32 {
+                    let a_body = self.rot.inverse() * rc.cross(dir);
+                    1.0 / p.mass + (a_body * a_body / p.inertia).element_sum()
+                };
+                let share = 1.0 / n_wheels as f32;
+                let f_lat_wanted = -v_lat / (inv_eff(l_dir) * dt) * share;
+                let f_long_wanted = -v_long / (inv_eff(f_dir) * dt) * share;
+                let limit = p.friction * c.f;
+                let mag = f_long_wanted.hypot(f_lat_wanted);
+                let k = if mag > limit && mag > 1e-6 { limit / mag } else { 1.0 };
+                let (fl, fc) = (f_long_wanted * k, f_lat_wanted * k);
+                let ft = f_dir * fl + l_dir * fc;
+                force += ft;
+                let rc_force = rc - up * (rc.dot(up) * ROLL_CENTRE_LEVER);
+                torque += rc_force.cross(ft);
+                self.state[i].long_force = fl;
+                self.state[i].lat_force = fc;
+                self.state[i].omega = vc.dot(f_dir) / radius;
+                self.state[i].adhesion_broken = false;
+                continue;
+            }
+
+            // ---- slip-based tyre model ------------------------------------------------------
+            let dtn = self.drivetrain.as_ref().unwrap();
+            let tyre = if self.wheels[i].steered { dtn.front_tyre } else { dtn.rear_tyre };
+            let wheel_inertia = 0.5 * tyre.wheel_mass * radius * radius
+                + if self.wheels[i].driven { reflected_inertia } else { 0.0 };
+            let inv_i = 1.0 / wheel_inertia;
+            let mut omega = self.state[i].omega;
+            // Engine torque spins the wheel up; brakes slow it; a locked (handbrake) wheel does not turn.
+            if self.wheels[i].driven {
+                omega += drive_torque * inv_i * dt;
+            }
+            let locked = self.inputs.handbrake && !self.wheels[i].steered;
+            if locked {
+                omega = 0.0;
+            } else if self.inputs.brake > 0.0 {
+                let t = self.inputs.brake.clamp(0.0, 1.0) * p.brake_g * p.mass * p.gravity / n_wheels as f32 * radius;
+                let d = t * inv_i * dt;
+                omega -= omega.signum() * d.min(omega.abs());
+            }
+            let vc = self.lin_vel + self.ang_vel.cross(rc);
             let v_long = vc.dot(f_dir);
             let v_lat = vc.dot(l_dir);
-            let inv_eff = |dir: Vec3| -> f32 {
-                let a_body = self.rot.inverse() * rc.cross(dir);
-                1.0 / p.mass + (a_body * a_body / p.inertia).element_sum()
-            };
-            let share = 1.0 / n_wheels as f32;
-            // Lateral: cancel the sideways slip (this wheel's share), limited below by the friction circle.
-            let mut grip_lat = 1.0;
-            if self.inputs.handbrake && !self.wheels[i].steered {
-                grip_lat = 0.35; // locked rear wheels slide: the start of a drift
+            let wheel_speed = omega * radius;
+            let slip = (wheel_speed - v_long) / v_long.abs().max(1.0);
+            let load = c.f;
+            let mut long_f = tyre.long.coef(slip) * load * (v_long - wheel_speed).abs();
+            let mut lat_f = tyre.lat.coef(-v_lat) * load * v_lat.abs();
+            // Friction cone: static coefficient until the limit has been broken, then dynamic.
+            let mu = if self.state[i].adhesion_broken { tyre.dynamic_mu } else { tyre.static_mu };
+            let cap = (mu * load).min(tyre.adhesive_limit);
+            let mut broken = false;
+            if long_f * long_f + lat_f * lat_f > cap * cap {
+                broken = true;
+                let v = f_dir * long_f + l_dir * (lat_f * (1.0 - tyre.long_force_bias));
+                let dyn_cap = (tyre.dynamic_mu * load).min(tyre.adhesive_limit);
+                let v = v.normalize_or_zero() * dyn_cap;
+                long_f = v.dot(f_dir);
+                lat_f = v.dot(l_dir);
             }
-            let f_lat_wanted = -v_lat / (inv_eff(l_dir) * dt) * share * grip_lat;
-            // Longitudinal: drive, brake, rolling resistance.
-            let mut f_long = 0.0;
-            if self.wheels[i].driven {
-                f_long += drive_per_wheel;
+            // Wheel spin reaction (with the overshoot guard at the free-rolling speed).
+            let rolling = v_long / radius;
+            let mut om_new = omega + (-long_f * radius) * inv_i * dt;
+            if (omega - rolling >= 0.0) != (om_new - rolling >= 0.0) {
+                om_new = rolling;
             }
-            // Parked: with no driver, or no pedals pressed at walking pace, the car holds its place.
-            let hold = self.drivetrain.is_none()
-                || (self.inputs.throttle < 0.02 && self.inputs.brake < 0.02 && speed_fwd.abs() < 1.5);
-            let brake_amount = if hold { 1.0 } else { self.inputs.brake.clamp(0.0, 1.0) };
-            let brake_amount = if self.inputs.handbrake && !self.wheels[i].steered { 1.0 } else { brake_amount };
-            let stop_force = |v: f32| -v / (inv_eff(f_dir) * dt) * share; // force that would stop this wheel's share
-            if brake_amount > 0.0 {
-                // Brakes act against the direction of motion, never pushing the car backwards.
-                let fb = stop_force(v_long);
-                let limit = brake_amount * p.brake_strength * p.friction * c.f;
-                f_long += fb.clamp(-limit, limit);
+            if locked {
+                om_new = 0.0;
             }
-            let roll = stop_force(v_long).clamp(-p.rolling * c.f, p.rolling * c.f);
-            f_long += roll;
-            // Friction circle: combined tangential force cannot exceed mu * N.
-            let limit = p.friction * c.f;
-            let mag = f_long.hypot(f_lat_wanted);
-            let k = if mag > limit && mag > 1e-6 { limit / mag } else { 1.0 };
-            let (fl, fc) = (f_long * k, f_lat_wanted * k);
-            let ft = f_dir * fl + l_dir * fc;
-            force += ft;
-            // Tyre forces act through a roll centre well above the road (arcade-style), so hard
-            // cornering does not tip the car over; the vertical lever arm is reduced.
-            let up = self.rot * Vec3::Y;
-            let rc_force = rc - up * (rc.dot(up) * ROLL_CENTRE_LEVER);
-            torque += rc_force.cross(ft);
-            self.state[i].long_force = fl;
-            self.state[i].lat_force = fc;
+            self.state[i].omega = om_new;
+            self.state[i].slip = slip;
+            self.state[i].adhesion_broken = broken;
+            let f_l = f_dir * long_f;
+            let f_c = l_dir * lat_f;
+            force += f_l + f_c;
+            // Tyre forces act on the body at the data-driven heights above/below the centre of mass.
+            let hub = self.wheels[i].hub;
+            let r_long = self.rot * Vec3::new(hub.x, p.long_force_height, hub.z);
+            let r_lat = self.rot * Vec3::new(hub.x, p.lat_force_height, hub.z);
+            torque += r_long.cross(f_l) + r_lat.cross(f_c);
+            self.state[i].long_force = long_f;
+            self.state[i].lat_force = lat_f;
         }
 
         // ---- aerodynamic drag ------------------------------------------------------------
@@ -448,6 +584,7 @@ mod tests {
             low_end_torque_factor: 0.5,
             differential: 2.9,
             idle_rpm: 1000.0,
+            fly_wheel_inertia: 0.2,
         }
     }
 
@@ -457,7 +594,12 @@ mod tests {
         for _ in 0..240 {
             s.step(1.0 / 60.0, &g);
         }
-        s.drivetrain = Some(Drivetrain { engine: engine(), steering: SteeringParams::placeholder() });
+        s.drivetrain = Some(Drivetrain {
+            engine: engine(),
+            steering: SteeringParams::placeholder(),
+            front_tyre: TyreParams::placeholder_front(),
+            rear_tyre: TyreParams::placeholder_rear(),
+        });
         s
     }
 
@@ -584,5 +726,51 @@ mod tests {
         // the car stayed upright
         assert!((s.rot * Vec3::Y).y > 0.95);
         let _ = max_lat_g;
+    }
+
+    #[test]
+    fn launch_is_slip_limited_and_wheels_spin_up() {
+        let mut s = driven_car();
+        let g = flat(0.0);
+        s.inputs.throttle = 1.0;
+        let mut max_rear_slip: f32 = 0.0;
+        let mut max_front_slip: f32 = 0.0;
+        for _ in 0..90 {
+            s.step(1.0 / 60.0, &g);
+            max_rear_slip = max_rear_slip.max(s.state[2].slip).max(s.state[3].slip);
+            max_front_slip = max_front_slip.max(s.state[0].slip.abs()).max(s.state[1].slip.abs());
+        }
+        // driven wheels turn faster than the road (positive slip) but stay within the curve's range;
+        // undriven wheels roll with the road
+        assert!(max_rear_slip > 0.01, "driven wheels never slipped: {max_rear_slip}");
+        assert!(max_rear_slip < 3.0, "runaway wheelspin: {max_rear_slip}");
+        assert!(max_front_slip < 0.5, "front wheels should roll freely: {max_front_slip}");
+        assert!(s.forward_speed() > 2.0, "launch too weak: {}", s.forward_speed());
+    }
+
+    #[test]
+    fn handbrake_breaks_rear_grip_and_rotates_the_car() {
+        let run = |handbrake: bool| {
+            let mut s = driven_car();
+            let g = flat(0.0);
+            s.inputs.throttle = 1.0;
+            for _ in 0..60 * 6 {
+                s.step(1.0 / 60.0, &g);
+            }
+            s.inputs = Inputs { throttle: 0.0, steer: 0.8, handbrake, ..Default::default() };
+            let mut max_yaw: f32 = 0.0;
+            let mut min_rear_lat: f32 = f32::MAX;
+            for _ in 0..60 {
+                s.step(1.0 / 60.0, &g);
+                max_yaw = max_yaw.max(s.ang_vel.y.abs());
+                min_rear_lat = min_rear_lat.min(s.state[2].lat_force.abs() + s.state[3].lat_force.abs());
+            }
+            assert!((s.rot * Vec3::Y).y > 0.9, "flipped");
+            (max_yaw, min_rear_lat, s.state[2].adhesion_broken || s.state[3].adhesion_broken)
+        };
+        let (yaw_plain, _, _) = run(false);
+        let (yaw_hb, _, broken) = run(true);
+        assert!(broken, "handbrake should push the rear tyres past their limit");
+        assert!(yaw_hb > yaw_plain * 1.2, "handbrake yaw {yaw_hb} vs plain {yaw_plain}");
     }
 }

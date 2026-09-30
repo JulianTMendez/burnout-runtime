@@ -57,7 +57,7 @@ fn main() -> Result<()> {
                 ("engine 1st gear", vec![]),
                 ("engine top gear", vec![]),
                 ("transmission efficiency", vec![]),
-                ("top speed guess", vec![]),
+                ("max speed", vec![]),
             ];
             let mut bad_gears = 0;
             for id in &all {
@@ -70,7 +70,7 @@ fn main() -> Result<()> {
                         if !(e.gear_ratios[0] < 0.0 && fwd.windows(2).all(|w| w[0] >= w[1] - 1e-4)) {
                             bad_gears += 1;
                         }
-                        for (i, v) in [h.mass, e.max_rpm, e.max_torque, e.differential, e.gear_ratios[1], e.gear_ratios[5], e.transmission_efficiency, h.top_speed_guess]
+                        for (i, v) in [h.mass, e.max_rpm, e.max_torque, e.differential, e.gear_ratios[1], e.gear_ratios[5], e.transmission_efficiency, h.max_speed]
                             .into_iter()
                             .enumerate()
                         {
@@ -94,19 +94,31 @@ fn main() -> Result<()> {
         Cmd::Show { id } => {
             let h = load(&cli.game_dir, &id)?;
             let e = &h.engine;
-            println!("{id}: mass {} (guess top speed {})", h.mass, h.top_speed_guess);
+            println!("{id}: mass {} kg, max speed {}", h.mass, h.max_speed);
             println!("engine: max torque {} @ fall-off {} rpm, max rpm {}, low-end factor {}, efficiency {}, differential {}", e.max_torque, e.torque_fall_off_rpm, e.max_rpm, e.low_end_torque_factor, e.transmission_efficiency, e.differential);
             println!("  gear ratios (R,1..5): {:?}", e.gear_ratios);
             println!("  gear-up rpm:          {:?}", e.gear_up_rpm);
             println!("  torque scales:        {:?}", e.torque_scales);
             println!("  flywheel inertia {} friction {}, engine braking {}, engine resistance {}, lsdm {}, gear change {}", e.fly_wheel_inertia, e.fly_wheel_friction, e.engine_braking, e.engine_resistance, e.lsdm_gear_up_speed, e.gear_change_time);
-            println!("suspension: {:?}", h.suspension);
-            println!("steering:   {:?}", h.steering);
-            println!("drift:      {:?}", h.drift);
-            println!("boost:      {:?}", h.boost);
-            println!("bodyroll:   {:?}", h.bodyroll);
-            println!("collision:  {:?}", h.collision);
-            println!("base:       {:?}", h.base);
+            for (title, rec) in [
+                ("suspension", &h.suspension),
+                ("steering", &h.steering),
+                ("drift", &h.drift),
+                ("boost", &h.boost),
+                ("bodyroll", &h.bodyroll),
+                ("collision", &h.collision),
+                ("base", &h.base),
+            ] {
+                println!("-- {title}");
+                for (name, v) in rec.iter() {
+                    let vals: Vec<String> = v.iter().map(|x| format!("{x}")).collect();
+                    println!("   {name:<40} {}", vals.join(", "));
+                }
+            }
+            if let (Some(f), Some(r)) = (h.front_tyre(), h.rear_tyre()) {
+                println!("front tyre: {f:?}");
+                println!("rear tyre:  {r:?}");
+            }
         }
     }
     Ok(())
