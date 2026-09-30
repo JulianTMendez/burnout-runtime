@@ -1,0 +1,8 @@
+[package]
+name = "bundle"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+flate2.workspace = true
+thiserror.workspace = true

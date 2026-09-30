@@ -1,0 +1,18 @@
+[package]
+name = "tools"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "bp-info"
+path = "src/bin/bp_info.rs"
+
+[[bin]]
+name = "bp-bundle"
+path = "src/bin/bp_bundle.rs"
+
+[dependencies]
+platform.workspace = true
+bundle.workspace = true
+clap.workspace = true
+anyhow.workspace = true
