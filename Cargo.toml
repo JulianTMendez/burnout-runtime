@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/platform", "crates/bundle", "crates/bp_texture", "crates/bp_model", "crates/renderer", "crates/app", "crates/tools"]
+members = ["crates/platform", "crates/bundle", "crates/bp_texture", "crates/bp_model", "crates/bp_material", "crates/assets", "crates/viewer", "crates/renderer", "crates/app", "crates/tools"]
 
 [workspace.package]
 version = "0.1.0"
@@ -22,11 +22,14 @@ crc32fast = "1"
 flate2 = "1"
 winit = "0.30"
 wgpu = "26"
+bytemuck = { version = "1", features = ["derive"] }
 pollster = "0.4"
 glam = "0.30"
 bundle = { path = "crates/bundle" }
 bp_texture = { path = "crates/bp_texture" }
 bp_model = { path = "crates/bp_model" }
+bp_material = { path = "crates/bp_material" }
+assets = { path = "crates/assets" }
 png = "0.17"
 platform = { path = "crates/platform" }
 renderer = { path = "crates/renderer" }

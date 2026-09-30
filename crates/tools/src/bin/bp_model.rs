@@ -2,7 +2,7 @@
 //! software preview (side/top/front) for visual verification.
 
 use anyhow::{bail, Context, Result};
-use bp_model::{semantic, Model, Renderable, VertexDescriptor};
+use bp_model::{Model, Renderable, VertexDescriptor};
 use bundle::{Bundle, ResourceEntry};
 use clap::Parser;
 use std::{collections::HashMap, fs::File, io::BufWriter, io::Write, path::PathBuf};
@@ -64,64 +64,16 @@ impl<'a> Ctx<'a> {
         VertexDescriptor::parse(&self.b.block(e, 0).ok()?).ok()
     }
 
-    /// Fraction of a mesh's vertices that look sane when read with `stride` and the
-    /// offsets of `d`: position inside the bounding sphere (with slack) and, when a
-    /// normal exists, unit length.
-    fn score(&self, r: &Renderable, m: &bp_model::Mesh, stride: u32, d: &VertexDescriptor) -> f32 {
-        let Some(po) = d.find(semantic::POSITION).map(|e| e.offset) else { return 0.0 };
-        let no = d.find(semantic::NORMAL).map(|e| e.offset);
-        let [cx, cy, cz, rad] = r.bounding_sphere;
-        let mut good = 0;
-        for v in m.base_vertex..m.base_vertex + m.num_vertices {
-            let Some(p) = r.read_f32s::<3>(stride, v, po) else { return 0.0 };
-            let inside = ((p[0] - cx).powi(2) + (p[1] - cy).powi(2) + (p[2] - cz).powi(2)).sqrt() <= rad * 1.2 + 0.01;
-            let unit = no.map_or(true, |o| {
-                r.read_f32s::<3>(stride, v, o)
-                    .is_some_and(|n| ((n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt() - 1.0).abs() < 0.05)
-            });
-            good += (inside && unit) as u32;
-        }
-        good as f32 / m.num_vertices.max(1) as f32
-    }
-
-    /// Pick (stride, descriptor) for one mesh among its declared descriptors.
-    /// HEURISTIC: the declared strides of a mesh's four descriptor slots do not
-    /// always agree with the physical layout, so the best-scoring candidate wins.
-    fn mesh_layout(&self, r: &Renderable, m: &bp_model::Mesh) -> Option<(u32, VertexDescriptor)> {
-        let mut best: Option<(f32, u32, VertexDescriptor)> = None;
-        for id in m.descriptors.iter().flatten() {
-            let Some(d) = self.descriptor(*id) else { continue };
-            let Some(stride) = d.declared_stride() else { continue };
-            let sc = self.score(r, m, stride, &d);
-            if best.as_ref().is_none_or(|(b, _, _)| sc > *b) {
-                best = Some((sc, stride, d));
-            }
-        }
-        best.filter(|(sc, _, _)| *sc >= 0.95).map(|(_, st, d)| (st, d))
-    }
-
     /// Decode all meshes; vertices are duplicated per mesh (no sharing across meshes).
     fn geometry(&self, r: &Renderable) -> Result<Geometry> {
         let mut g = Geometry { pos: vec![], nrm: vec![], uv: vec![], tris: vec![] };
         for m in &r.meshes {
-            let Some((stride, d)) = self.mesh_layout(r, m) else { bail!("vertex layout unresolved") };
-            let po = d.find(semantic::POSITION).map(|e| e.offset).context("no position")?;
-            let no = d.find(semantic::NORMAL).map(|e| e.offset);
-            let uo = d.find(semantic::UV0).map(|e| e.offset);
+            let Some(dm) = bp_model::decode_mesh(r, m, |id| self.descriptor(id)) else { bail!("vertex layout unresolved") };
             let first = g.pos.len() as u32;
-            for v in m.base_vertex..m.base_vertex + m.num_vertices {
-                g.pos.push(r.read_f32s::<3>(stride, v, po).context("position out of range")?);
-                g.nrm.push(no.and_then(|o| r.read_f32s::<3>(stride, v, o)).unwrap_or([0.0, 1.0, 0.0]));
-                g.uv.push(uo.and_then(|o| r.read_f32s::<2>(stride, v, o)).unwrap_or([0.0, 0.0]));
-            }
-            for t in 0..m.triangle_count {
-                let i = (m.start_index + t * 3) as usize;
-                let tri = [0, 1, 2].map(|k| r.indices[i + k] as u32);
-                if tri.iter().any(|&x| x < m.base_vertex || x >= m.base_vertex + m.num_vertices) {
-                    bail!("index outside mesh vertex range");
-                }
-                g.tris.push(tri.map(|x| x - m.base_vertex + first));
-            }
+            g.pos.extend(dm.positions);
+            g.nrm.extend(dm.normals);
+            g.uv.extend(dm.uvs);
+            g.tris.extend(dm.indices.chunks_exact(3).map(|t| [t[0] + first, t[1] + first, t[2] + first]));
         }
         Ok(g)
     }

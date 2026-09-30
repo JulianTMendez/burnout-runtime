@@ -9,3 +9,5 @@ winit.workspace = true
 pollster.workspace = true
 tracing.workspace = true
 anyhow.workspace = true
+glam.workspace = true
+bytemuck.workspace = true

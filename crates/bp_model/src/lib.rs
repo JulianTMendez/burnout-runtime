@@ -292,6 +292,77 @@ impl GraphicsSpec {
     }
 }
 
+// ---------------------------------------------------------------- mesh decoding
+
+/// One mesh decoded to plain arrays, indices rebased to start at 0.
+#[derive(Debug, Clone, Default)]
+pub struct DecodedMesh {
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub uvs: Vec<[f32; 2]>,
+    pub indices: Vec<u32>,
+}
+
+fn mesh_score(r: &Renderable, m: &Mesh, stride: u32, d: &VertexDescriptor) -> f32 {
+    let Some(po) = d.find(semantic::POSITION).map(|e| e.offset) else { return 0.0 };
+    let no = d.find(semantic::NORMAL).map(|e| e.offset);
+    let [cx, cy, cz, rad] = r.bounding_sphere;
+    let mut good = 0;
+    for v in m.base_vertex..m.base_vertex + m.num_vertices {
+        let Some(p) = r.read_f32s::<3>(stride, v, po) else { return 0.0 };
+        let inside = ((p[0] - cx).powi(2) + (p[1] - cy).powi(2) + (p[2] - cz).powi(2)).sqrt() <= rad * 1.2 + 0.01;
+        let unit = no.is_none_or(|o| {
+            r.read_f32s::<3>(stride, v, o).is_some_and(|n| ((n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt() - 1.0).abs() < 0.05)
+        });
+        good += (inside && unit) as u32;
+    }
+    good as f32 / m.num_vertices.max(1) as f32
+}
+
+/// Decode a mesh, choosing its vertex layout among its declared descriptors.
+/// HEURISTIC: the declared strides of a mesh's four descriptor slots do not
+/// always match the physical layout, so the candidate whose vertices look sane
+/// (inside the bounding sphere, unit normals) with score >= 0.95 wins.
+pub fn decode_mesh(
+    r: &Renderable,
+    m: &Mesh,
+    descriptor_of: impl Fn(u64) -> Option<VertexDescriptor>,
+) -> Option<DecodedMesh> {
+    let mut best: Option<(f32, u32, VertexDescriptor)> = None;
+    for id in m.descriptors.iter().flatten() {
+        let Some(d) = descriptor_of(*id) else { continue };
+        let Some(stride) = d.declared_stride() else { continue };
+        let sc = mesh_score(r, m, stride, &d);
+        if best.as_ref().is_none_or(|(b, _, _)| sc > *b) {
+            best = Some((sc, stride, d));
+        }
+    }
+    let (sc, stride, d) = best?;
+    if sc < 0.95 {
+        return None;
+    }
+    let po = d.find(semantic::POSITION)?.offset;
+    let no = d.find(semantic::NORMAL).map(|e| e.offset);
+    let uo = d.find(semantic::UV0).map(|e| e.offset);
+    let mut out = DecodedMesh::default();
+    for v in m.base_vertex..m.base_vertex + m.num_vertices {
+        out.positions.push(r.read_f32s::<3>(stride, v, po)?);
+        out.normals.push(no.and_then(|o| r.read_f32s::<3>(stride, v, o)).unwrap_or([0.0, 1.0, 0.0]));
+        out.uvs.push(uo.and_then(|o| r.read_f32s::<2>(stride, v, o)).unwrap_or([0.0, 0.0]));
+    }
+    for t in 0..m.triangle_count {
+        let i = (m.start_index + t * 3) as usize;
+        for k in 0..3 {
+            let x = *r.indices.get(i + k)? as u32;
+            if x < m.base_vertex || x >= m.base_vertex + m.num_vertices {
+                return None;
+            }
+            out.indices.push(x - m.base_vertex);
+        }
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

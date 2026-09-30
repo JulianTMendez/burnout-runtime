@@ -1,0 +1,23 @@
+[package]
+name = "viewer"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "bp-viewer"
+path = "src/main.rs"
+
+[dependencies]
+assets.workspace = true
+bundle.workspace = true
+bp_model.workspace = true
+bp_texture.workspace = true
+bp_material.workspace = true
+platform.workspace = true
+renderer.workspace = true
+winit.workspace = true
+glam.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+png.workspace = true

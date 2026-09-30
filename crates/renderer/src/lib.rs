@@ -4,11 +4,16 @@ use anyhow::{Context, Result};
 use std::sync::Arc;
 use winit::window::Window;
 
+pub mod scene;
+
+const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+
 pub struct Renderer {
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
+    depth: wgpu::TextureView,
     pub adapter_info: wgpu::AdapterInfo,
 }
 
@@ -36,7 +41,8 @@ impl Renderer {
             adapter_info.backend,
             adapter_info.device_type
         );
-        Ok(Self { surface, device, queue, config, adapter_info })
+        let depth = make_depth(&device, config.width, config.height);
+        Ok(Self { surface, device, queue, config, depth, adapter_info })
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -46,6 +52,11 @@ impl Renderer {
         self.config.width = width;
         self.config.height = height;
         self.surface.configure(&self.device, &self.config);
+        self.depth = make_depth(&self.device, width, height);
+    }
+
+    pub fn aspect(&self) -> f32 {
+        self.config.width as f32 / self.config.height.max(1) as f32
     }
 
     /// Clears the frame to `rgb` and presents.
@@ -83,4 +94,19 @@ impl Renderer {
         self.queue.submit([enc.finish()]);
         frame.present();
     }
+}
+
+fn make_depth(device: &wgpu::Device, w: u32, h: u32) -> wgpu::TextureView {
+    device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: Some("depth"),
+            size: wgpu::Extent3d { width: w.max(1), height: h.max(1), depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        })
+        .create_view(&Default::default())
 }

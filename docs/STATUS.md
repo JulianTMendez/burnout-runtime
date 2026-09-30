@@ -10,6 +10,7 @@ Last updated: 2026-09-30
 - `bp-bundle list|info|extract`: BundleV2 reader (header, entries, zlib blocks, imports, endian detection).
 
 ## Partially working
+- Phase 6/model viewer: `bp-viewer` renders a whole vehicle (VEH_CARBB1GT: 173 meshes, 22 textures, none skipped) through wgpu with an orbit camera, switchable texture slots, LODs; verified by offscreen screenshots and a 10 s interactive launch. No shader emulation, paint colour, wheels or mips yet. See research/formats/material.md.
 - Phase 5: renderables (77,328) all parse and decode; fender part renders in a software preview. Vertex-stride selection is a heuristic. A whole vehicle body assembles from its graphics spec (0x10006) in a software preview; wheels and materials are missing. See research/formats/model.md.
 - Phase 4: textures decode (6263/6263, verified visually on 2). `bp-tex` dumps PNGs. Interactive wgpu viewer and mip layout still to do. See research/formats/texture.md.
 - Phase 3 started: type-id catalog and import-graph tools (`bp-bundle catalog|deps`); rendering chain Model->Renderable->Material->TextureState->Texture confirmed. See research/formats/resource_types.md.
@@ -28,4 +29,4 @@ See `research/UNKNOWN.md`. Highlights: real bundle validation, the original's si
 1. Obtain the install; run `bp-info --list-bundles`, record exe hash in `KNOWN_EXES`.
 2. Validate `bp-bundle` across every bundle; fix header/entry layout per real data; compare against a community tool (Bundle Manager).
 3. Phase 3: world = `TRK_UNIT*_GR.BNDL` (369 units) + `WORLDCOL.BIN`; decode their unknown types.
-4. Phase 6: decode materials (0x01/0x0e/0x0f), wgpu model+texture viewer + mip layout. 
+4. Wheels (`WHEELS/`), paint colour and shader constants, other vehicles, then the world (`TRK_UNIT*_GR.BNDL`) + mip layout. 
