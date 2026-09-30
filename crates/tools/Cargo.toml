@@ -15,6 +15,7 @@ path = "src/bin/bp_bundle.rs"
 platform.workspace = true
 bundle.workspace = true
 bp_texture.workspace = true
+bp_model.workspace = true
 png.workspace = true
 clap.workspace = true
 anyhow.workspace = true
@@ -22,3 +23,7 @@ anyhow.workspace = true
 [[bin]]
 name = "bp-tex"
 path = "src/bin/bp_tex.rs"
+
+[[bin]]
+name = "bp-model"
+path = "src/bin/bp_model.rs"

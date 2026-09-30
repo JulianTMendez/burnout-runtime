@@ -242,6 +242,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "bp_model"
+version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "bp_texture"
 version = "0.1.0"
 dependencies = [
@@ -2235,6 +2242,7 @@ name = "tools"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bp_model",
  "bp_texture",
  "bundle",
  "clap",
