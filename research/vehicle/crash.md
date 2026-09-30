@@ -21,3 +21,6 @@
 - Body shape from the real model bounds (and later deformable mesh), roof/side landings, rolling, proper tyre-vs-wall scraping.
 - Crash amplification factors while crashing, tangential-impulse term, sounds/events, takedown (car-vs-car) responses, traffic.
 - Real restitution/friction per surface (`SURFACELIST.BIN` is not decoded).
+
+## Crash replay camera (viewer, own design)
+When a crash is flagged the viewer slows the simulation to 15 % for 3 s, eases back to real time over the next 1.5 s, and takes over the camera: it starts wide (12 m) and low (8 deg) about 60 degrees to one side of the surface normal of the impact, then sweeps 70 degrees round the car while dollying in to 6.5 m and rising to 22 deg. The side alternates with the impact step. `X` toggles it, `--no-crash-cam` disables it. The shape (slow motion, orbiting camera) follows the general idea of the original's crash view; its actual timings, cuts and camera paths are not known. Only the time-scale and pose curves are unit-tested; the live behaviour has not been watched.

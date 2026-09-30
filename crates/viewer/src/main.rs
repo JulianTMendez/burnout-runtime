@@ -104,6 +104,9 @@ struct Cli {
     /// Start with baked vertex colours off (toggle with V)
     #[arg(long)]
     no_vertex_colors: bool,
+    /// Disable the slow-motion crash replay camera (toggle with X)
+    #[arg(long)]
+    no_crash_cam: bool,
     /// Do not draw the collision-derived base ground under the world
     #[arg(long)]
     no_ground: bool,
@@ -519,6 +522,46 @@ impl Streamer {
 
 // ---------------------------------------------------------------- cameras
 
+/// Crash replay: slow motion with a cinematic camera that sweeps round the car.
+const CRASH_CAM_SECS: f32 = 4.5;
+const CRASH_CAM_SLOW_SECS: f32 = 3.0;
+const CRASH_CAM_SLOW: f32 = 0.15;
+
+struct CrashCam {
+    /// Real seconds since the crash.
+    t: f32,
+    /// Camera yaw (degrees) at the start, and the sweep direction (+1 / -1).
+    yaw0: f32,
+    dir: f32,
+}
+
+/// Simulation speed factor `t` seconds into the replay: slow, then easing back to real time.
+fn crash_time_scale(t: f32) -> f32 {
+    if t <= CRASH_CAM_SLOW_SECS {
+        CRASH_CAM_SLOW
+    } else {
+        let k = ((t - CRASH_CAM_SLOW_SECS) / (CRASH_CAM_SECS - CRASH_CAM_SLOW_SECS)).clamp(0.0, 1.0);
+        let k = k * k * (3.0 - 2.0 * k);
+        CRASH_CAM_SLOW + (1.0 - CRASH_CAM_SLOW) * k
+    }
+}
+
+/// Camera (yaw, pitch, distance) `t` seconds into the replay: starts wide and low on the side
+/// of the impact, then sweeps round and dollies in.
+fn crash_cam_pose(cam: &CrashCam) -> (f32, f32, f32) {
+    let k = (cam.t / CRASH_CAM_SECS).clamp(0.0, 1.0);
+    let e = k * k * (3.0 - 2.0 * k);
+    (cam.yaw0 + cam.dir * 70.0 * e, 8.0 + 14.0 * e, 12.0 - 5.5 * e)
+}
+
+/// Where the replay camera starts: in front of the surface that was hit, 60 degrees to one side.
+fn crash_cam_start(impact_normal: Vec3, step: u64) -> CrashCam {
+    let n = Vec3::new(impact_normal.x, 0.0, impact_normal.z);
+    let base = if n.length() > 1e-3 { n.x.atan2(n.z).to_degrees() } else { 0.0 };
+    let dir = if step % 2 == 0 { 1.0 } else { -1.0 };
+    CrashCam { t: 0.0, yaw0: base - dir * 60.0, dir }
+}
+
 fn dir_from(yaw: f32, pitch: f32) -> Vec3 {
     Vec3::new(
         pitch.to_radians().cos() * yaw.to_radians().sin(),
@@ -590,6 +633,8 @@ struct App {
     scene: Option<Scene>,
     orbit: Orbit,
     chase: bool,
+    crash_cam: Option<CrashCam>,
+    crash_cam_enabled: bool,
     fly: Option<Fly>,
     keys: HashSet<KeyCode>,
     last_frame: Instant,
@@ -777,7 +822,7 @@ impl App {
                 let boost = if c.sim.boost_button { "BOOST  " } else { "" };
                 let crash = c.sim.crash_model.as_ref().map_or(String::new(), |m| format!("{}{} hits  ", if m.crashed { "CRASHED  " } else { "" }, m.impact_count));
                 let drift = c.sim.drift_model.as_ref().filter(|d| d.state.is_drifting()).map_or(String::new(), |d| format!("  DRIFT {:?} scale {:.2}", d.state.dir, d.state.drift_scale));
-                format!("  {:.0} km/h  gear {g}  {:.0} rpm{drift}  {boost}{crash}(WASD drive, Space handbrake, Shift boost, H chase cam)", c.sim.forward_speed() * 3.6, c.sim.rpm)
+                format!("  {:.0} km/h  gear {g}  {:.0} rpm{drift}  {boost}{crash}(WASD drive, Space handbrake, Shift boost, H chase cam, X crash cam)", c.sim.forward_speed() * 3.6, c.sim.rpm)
             }
         });
         format!(
@@ -937,6 +982,12 @@ impl ApplicationHandler for App {
                         tracing::info!("collision colouring: {}", COLOUR_MODES[self.overlay.colour_mode]);
                     }
                     Key::Character("h") => self.chase = !self.chase,
+                    Key::Character("x") => {
+                        self.crash_cam_enabled = !self.crash_cam_enabled;
+                        if !self.crash_cam_enabled {
+                            self.crash_cam = None;
+                        }
+                    }
                     Key::Character("f") => {
                         self.fly = match self.fly.take() {
                             Some(_) => None,
@@ -986,10 +1037,34 @@ impl ApplicationHandler for App {
                         };
                         car.sim.boost_button = k(KeyCode::ShiftLeft);
                     }
-                    let n = car.clock.advance(Duration::from_secs_f32(dt));
+                    // crash replay: slow the simulation and take over the camera
+                    let scale = self.crash_cam.as_ref().map_or(1.0, |c| crash_time_scale(c.t));
+                    let n = car.clock.advance(Duration::from_secs_f32(dt * scale));
                     car.step(n);
+                    if self.crash_cam_enabled && self.crash_cam.is_none() {
+                        if let Some(cm) = car.sim.crash_model.as_mut() {
+                            if cm.crashed {
+                                if let Some(imp) = cm.last_impact {
+                                    self.crash_cam = Some(crash_cam_start(imp.normal, imp.step));
+                                    tracing::info!("crash at {:.1} m/s: replay camera", imp.closing_speed);
+                                }
+                            }
+                            cm.crashed = false; // re-arm for the next crash
+                        }
+                    }
                     self.orbit.center = car.sim.pos + Vec3::Y * 0.8;
-                    if self.chase && self.fly.is_none() {
+                    if let Some(cc) = &mut self.crash_cam {
+                        cc.t += dt;
+                        let (yaw, pitch, dist) = crash_cam_pose(cc);
+                        self.orbit.yaw = yaw;
+                        self.orbit.pitch = pitch;
+                        self.orbit.dist = dist;
+                        if cc.t >= CRASH_CAM_SECS {
+                            self.crash_cam = None;
+                            self.orbit.pitch = 15.0;
+                            self.orbit.dist = 9.0;
+                        }
+                    } else if self.chase && self.fly.is_none() {
                         // Follow behind the car: camera direction (from car to eye) is opposite the heading.
                         let fwd = car.sim.rot * Vec3::Z;
                         let want = fwd.x.atan2(fwd.z).to_degrees() + 180.0;
@@ -1347,6 +1422,7 @@ fn main() -> Result<()> {
         vehicle_files.extend(d.body.iter().map(|p| p.file));
         vehicle_files.insert(d.wheel_file);
     }
+    let cli_no_crash_cam = cli.no_crash_cam;
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut app = App {
@@ -1377,6 +1453,8 @@ fn main() -> Result<()> {
         scene: None,
         orbit,
         chase: true,
+        crash_cam: None,
+        crash_cam_enabled: !cli_no_crash_cam,
         fly,
         keys: HashSet::new(),
         last_frame: Instant::now(),
@@ -1408,5 +1486,36 @@ fn main() -> Result<()> {
     match app.error {
         Some(e) => Err(e),
         None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod crash_cam_tests {
+    use super::*;
+
+    #[test]
+    fn time_scale_is_slow_then_recovers_to_real_time() {
+        assert_eq!(crash_time_scale(0.0), CRASH_CAM_SLOW);
+        assert_eq!(crash_time_scale(CRASH_CAM_SLOW_SECS), CRASH_CAM_SLOW);
+        assert!((crash_time_scale(CRASH_CAM_SECS) - 1.0).abs() < 1e-6);
+        let mut prev = 0.0;
+        for i in 0..=45 {
+            let s = crash_time_scale(i as f32 * 0.1);
+            assert!(s >= prev - 1e-6 && (CRASH_CAM_SLOW..=1.0 + 1e-6).contains(&s));
+            prev = s;
+        }
+    }
+
+    #[test]
+    fn camera_starts_beside_the_impact_and_dollies_in() {
+        let a = crash_cam_start(Vec3::new(0.0, 0.0, -1.0), 10);
+        let b = crash_cam_start(Vec3::new(0.0, 0.0, -1.0), 11);
+        assert_eq!(a.dir, -b.dir);
+        // the wall normal points at yaw 180; the camera starts 60 degrees to one side of it
+        assert!((a.yaw0 - 120.0).abs() < 1e-3 || (a.yaw0 - 240.0).abs() < 1e-3);
+        let start = crash_cam_pose(&CrashCam { t: 0.0, ..a });
+        let end = crash_cam_pose(&CrashCam { t: CRASH_CAM_SECS, ..a });
+        assert!(end.2 < start.2 && end.1 > start.1);
+        assert!(((end.0 - start.0).abs() - 70.0).abs() < 1e-3);
     }
 }
