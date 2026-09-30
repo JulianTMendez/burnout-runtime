@@ -258,6 +258,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "bp_deform"
+version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "bp_material"
 version = "0.1.0"
 
@@ -2296,6 +2303,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "assets",
+ "bp_deform",
  "bp_model",
  "bp_texture",
  "bp_vehicle",

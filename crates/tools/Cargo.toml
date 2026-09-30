@@ -24,6 +24,10 @@ name = "bp-col"
 path = "src/bin/bp_col.rs"
 
 [[bin]]
+name = "bp-def"
+path = "src/bin/bp_def.rs"
+
+[[bin]]
 name = "bp-veh"
 path = "src/bin/bp_veh.rs"
 
@@ -39,6 +43,7 @@ bp_texture.workspace = true
 bp_model.workspace = true
 collision_bp.workspace = true
 bp_vehicle.workspace = true
+bp_deform.workspace = true
 png.workspace = true
 clap.workspace = true
 anyhow.workspace = true
