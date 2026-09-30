@@ -18,6 +18,10 @@ enum Cmd {
     List { file: PathBuf },
     /// Parse every bnd2 file under a directory and decode all blocks and imports
     Verify { dir: PathBuf },
+    /// Tally resource type ids across a directory tree
+    Catalog { dir: PathBuf },
+    /// Import edges by resource type, resolved within the given bundle files
+    Deps { files: Vec<PathBuf> },
     /// Print header details
     Info { file: PathBuf },
     /// Write each resource block to <out>/<id>_<type>.blk<N>
@@ -40,6 +44,8 @@ fn main() -> Result<()> {
             }
         }
         Cmd::Verify { dir } => verify(&dir)?,
+        Cmd::Catalog { dir } => catalog(&dir)?,
+        Cmd::Deps { files } => deps(&files)?,
         Cmd::Info { file } => {
             let data = std::fs::read(&file).with_context(|| file.display().to_string())?;
             let b = Bundle::parse(&data)?;
@@ -135,6 +141,80 @@ fn verify(dir: &std::path::Path) -> Result<()> {
     println!("distinct type ids: {}", types.len());
     for (k, (n, ex)) in reasons {
         println!("FAIL x{n}: {k}  e.g. {}", ex.display());
+    }
+    Ok(())
+}
+
+fn catalog(dir: &std::path::Path) -> Result<()> {
+    use std::collections::{BTreeMap, BTreeSet};
+    #[derive(Default)]
+    struct T {
+        n: usize,
+        bytes: [u64; 3],
+        min: [usize; 3],
+        max: [usize; 3],
+        imports: u64,
+        files: BTreeSet<String>,
+        ext: BTreeMap<String, usize>,
+    }
+    let mut files = Vec::new();
+    collect(dir, &mut files);
+    files.sort();
+    let mut t: BTreeMap<u32, T> = BTreeMap::new();
+    for f in files {
+        if f.components().any(|c| c.as_os_str() == "DLC Unlocker") {
+            continue;
+        }
+        let Ok(data) = std::fs::read(&f) else { continue };
+        let Ok(b) = Bundle::parse(&data) else { continue };
+        let rel = f.strip_prefix(dir).unwrap_or(&f).to_string_lossy().replace('\\', "/");
+        let ext = f.extension().map(|e| e.to_string_lossy().to_uppercase()).unwrap_or_default();
+        for e in &b.entries {
+            let x = t.entry(e.type_id).or_insert_with(|| T { min: [usize::MAX; 3], ..Default::default() });
+            x.n += 1;
+            x.imports += e.import_count as u64;
+            for k in 0..3 {
+                let s = e.uncompressed[k].size();
+                x.bytes[k] += s as u64;
+                x.min[k] = x.min[k].min(s);
+                x.max[k] = x.max[k].max(s);
+            }
+            if x.files.len() < 4 {
+                x.files.insert(rel.clone());
+            }
+            *x.ext.entry(ext.clone()).or_default() += 1;
+        }
+    }
+    println!("| type | count | main B (min/max/total) | gfx-sys B | gfx-lcl B | imports | extensions | examples |");
+    println!("|---|---|---|---|---|---|---|---|");
+    for (id, x) in &t {
+        let r = |k: usize| if x.bytes[k] == 0 { "-".to_string() } else { format!("{}/{}/{}", x.min[k], x.max[k], x.bytes[k]) };
+        let ex: Vec<_> = x.ext.iter().map(|(e, n)| format!("{e}:{n}")).collect();
+        let fl: Vec<_> = x.files.iter().cloned().collect();
+        println!("| {id:#x} | {} | {} | {} | {} | {} | {} | {} |", x.n, r(0), r(1), r(2), x.imports, ex.join(" "), fl.join(", "));
+    }
+    Ok(())
+}
+
+fn deps(files: &[PathBuf]) -> Result<()> {
+    use std::collections::BTreeMap;
+    let mut edges: BTreeMap<(u32, String), usize> = BTreeMap::new();
+    for f in files {
+        let data = std::fs::read(f).with_context(|| f.display().to_string())?;
+        let b = Bundle::parse(&data)?;
+        let ids: std::collections::HashMap<u64, u32> = b.entries.iter().map(|e| (e.id, e.type_id)).collect();
+        for e in &b.entries {
+            for i in b.imports(e)? {
+                let to = match ids.get(&i.id) {
+                    Some(t) => format!("{t:#x}"),
+                    None => "external".to_string(),
+                };
+                *edges.entry((e.type_id, to)).or_default() += 1;
+            }
+        }
+    }
+    for ((from, to), n) in edges {
+        println!("{from:#x} -> {to}: {n}");
     }
     Ok(())
 }
