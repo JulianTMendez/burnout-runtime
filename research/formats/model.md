@@ -33,3 +33,13 @@ Main block: word0 = offset of renderable-pointer array (imports patch each slot)
 Skinning/skeleton, mesh matrix meaning, the two other vertex streams implied by the extra descriptors, semantic table completeness, per-part placement of a whole vehicle (type 0x10006), world instance placement.
 
 Implementation: `crates/bp_model` (pure parsers), `bp-model` tool (`--obj`, `--preview`, directory check).
+
+## Vehicle graphics spec (0x10006) - LIKELY
+```
+w0=3  w1=part count (30)  w2=offset of part array  w3=extra count (6)  w4=offset of extra array  w5=offset of 4x4 matrices
+part array: one u32 slot per part; the slot is an import (model 0x2a); its pre-patch value is the matrix index (0..29)
+extra array: 12-byte entries {model import, a, b}
+matrices: 0x40 bytes each, row-major, translation in row 3 (row-vector convention)
+tables after the matrices (32 bytes each): byte ids, byte flags, then 32 pointers to identity-ish 4x4 matrices (joint state?) - meaning UNKNOWN
+```
+Evidence: VEH_CARBB1GT_GR.BIN - placing LOD0 of the 30 main parts with matrix i gives a coherent coupe (body, spoiler, undercarriage, mirrors, bumpers), checked in a 3-view software render (`bp-model --vehicle --preview`). Extras (models 30-35): matrix index field is uncertain (`a` puts them inside the body; `b` scatters them), so they are UNVERIFIED. Wheels are not in this bundle (expected in `WHEELS/`).

@@ -21,6 +21,12 @@ struct Cli {
     model: Option<String>,
     #[arg(long, default_value_t = 0)]
     lod: usize,
+    /// Assemble every part of the first vehicle graphics spec (type 0x10006)
+    #[arg(long)]
+    vehicle: bool,
+    /// With --vehicle: only the first N parts
+    #[arg(long)]
+    parts: Option<usize>,
     #[arg(long)]
     obj: Option<PathBuf>,
     #[arg(long)]
@@ -133,6 +139,34 @@ fn main() -> Result<()> {
     for e in &models {
         let m = Model::parse(&b.block(e, 0)?, &cx.imports(e)?)?;
         println!("model {:#010x}: {} LODs {:x?} dist {:?}", e.id, m.lods.len(), m.lods, m.lod_distances);
+    }
+    if cli.vehicle {
+        let se = b.entries.iter().find(|e| e.type_id == 0x10006).context("no graphics spec in bundle")?;
+        let spec = bp_model::GraphicsSpec::parse(&b.block(se, 0)?, &cx.imports(se)?)?;
+        let mut g = Geometry { pos: vec![], nrm: vec![], uv: vec![], tris: vec![] };
+        let (mut placed, mut missing) = (0, 0);
+        for part in spec.parts.iter().take(cli.parts.unwrap_or(usize::MAX)) {
+            let lod0 = cx.by_id.get(&part.model).and_then(|e| Model::parse(&b.block(e, 0).ok()?, &cx.imports(e).ok()?).ok()).and_then(|m| m.lods.first().copied());
+            let Some(re) = lod0.and_then(|id| cx.by_id.get(&id)) else {
+                missing += 1;
+                continue;
+            };
+            let pg = cx.geometry(&cx.renderable(re)?)?;
+            let base = g.pos.len() as u32;
+            let m = part.matrix;
+            for (p, n) in pg.pos.iter().zip(&pg.nrm) {
+                g.pos.push([0, 1, 2].map(|k| p[0] * m[k] + p[1] * m[4 + k] + p[2] * m[8 + k] + m[12 + k]));
+                g.nrm.push([0, 1, 2].map(|k| n[0] * m[k] + n[1] * m[4 + k] + n[2] * m[8 + k]));
+            }
+            g.uv.extend(&pg.uv);
+            g.tris.extend(pg.tris.iter().map(|t| t.map(|i| i + base)));
+            placed += 1;
+        }
+        println!("vehicle: {placed} parts placed, {missing} without geometry in this bundle; {} verts, {} tris", g.pos.len(), g.tris.len());
+        if let Some(p) = &cli.preview {
+            write_preview(p, &g)?;
+        }
+        return Ok(());
     }
     let want = cli.model.as_deref().map(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16)).transpose()?;
     let Some(me) = models.iter().find(|e| want.is_none_or(|w| e.id == w)) else { bail!("model not found") };

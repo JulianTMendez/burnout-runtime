@@ -238,6 +238,60 @@ impl Model {
     }
 }
 
+// ---------------------------------------------------------------- vehicle graphics spec
+
+/// One placed part of a vehicle: a model plus a row-major 4x4 transform
+/// (row-vector convention: translation in the last row).
+#[derive(Debug, Clone)]
+pub struct Part {
+    pub model: u64,
+    pub matrix: [f32; 16],
+}
+
+/// Vehicle graphics spec (type 0x10006). LIKELY layout, checked on one vehicle:
+///   word0 = 3 (version?)  word1 = part count  word2 = offset of part array
+///   word3 = extra-part count  word4 = offset of extra-part array (12-byte entries)
+///   word5 = offset of 4x4 matrices (0x40 bytes each).
+/// Each slot of the part array is an import (model); its pre-patch value is the
+/// matrix index. Extra entries: { model import, u32 a, u32 b } where `a` is
+/// used as the matrix index (UNVERIFIED: `b` as index put stray plates and strips
+/// off the body; `a` places them inside it, but their true role is unknown).
+#[derive(Debug, Clone)]
+pub struct GraphicsSpec {
+    pub parts: Vec<Part>,
+}
+
+impl GraphicsSpec {
+    pub fn parse(main: &[u8], imports: &[ImportRef]) -> Result<Self, ModelError> {
+        let r = Rd(main, "graphics spec");
+        let count = r.u32(4)? as usize;
+        let arr = r.u32(8)? as usize;
+        let extra_count = r.u32(12)? as usize;
+        let extra = r.u32(16)? as usize;
+        let mats = r.u32(20)? as usize;
+        let matrix = |idx: usize| -> Result<[f32; 16], ModelError> {
+            let mut m = [0f32; 16];
+            for (k, v) in m.iter_mut().enumerate() {
+                *v = r.f32(mats + idx * 64 + k * 4)?;
+            }
+            Ok(m)
+        };
+        let mut parts = Vec::new();
+        for i in 0..count {
+            if let Some(model) = import_at(imports, arr + i * 4) {
+                parts.push(Part { model, matrix: matrix(i)? });
+            }
+        }
+        for k in 0..extra_count {
+            if let Some(model) = import_at(imports, extra + k * 12) {
+                let idx = r.u32(extra + k * 12 + 4)? as usize;
+                parts.push(Part { model, matrix: matrix(idx)? });
+            }
+        }
+        Ok(GraphicsSpec { parts })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
