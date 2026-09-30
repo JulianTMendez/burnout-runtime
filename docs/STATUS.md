@@ -10,7 +10,7 @@ Last updated: 2026-09-30
 - `bp-bundle list|info|extract`: BundleV2 reader (header, entries, zlib blocks, imports, endian detection).
 
 ## Partially working
-- `bp-bundle verify` passes on all 1951 bundles in `D:ecompuild\game_official` (see research/formats/bundlev2.md); container layout is STRONG on X360, retail PC still unseen.
+- `bp-bundle verify` passes on all 1951 bundles in `D:/recomp/build/game_official` (see research/formats/bundlev2.md); container layout is STRONG on X360, retail PC still unseen.
 - BundleV2 layout is LIKELY only. It comes from public docs plus a diagnostic script in the sibling decomp workspace, and has been tested against **synthetic** bundles we wrote ourselves. That proves parser self-consistency, not format correctness.
 - Version detection: `KNOWN_EXES` is empty. Installs report `UNVERIFIED` until a real hash is recorded.
 

@@ -2,7 +2,7 @@
 
 Confidence: STRONG for the container layout; still UNVERIFIED for retail PC (platform id for retail PC unseen).
 
-Validation 2026-09-30 (`bp-bundle verify D:ecompuild\game_official`): 1951 bundles, 363,775 resources, 0 failures. Every block decoded to exactly its declared size and every import table stayed in bounds.
+Validation 2026-09-30 (`bp-bundle verify D:/recomp/build/game_official`): 1951 bundles, 363,775 resources, 0 failures. Every block decoded to exactly its declared size and every import table stayed in bounds.
 - 6 files are platform 2 (X360 originals, big-endian; 5 zlib-compressed, 1 not). This is the strongest evidence: real console data confirms header, entry offsets, size words, zlib blocks and BE detection.
 - 1945 files are platform 4 (uncompressed, converted by the decomp tooling, not retail PC). They confirm only that the layout is self-consistent, not that retail PC matches.
 - 65 distinct type ids seen (not yet catalogued).
