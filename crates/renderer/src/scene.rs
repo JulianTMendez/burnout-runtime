@@ -39,6 +39,8 @@ pub struct MeshData {
     pub cutout: bool,
     /// Alpha-blend over what is already drawn (road markings and other decal layers).
     pub blend: bool,
+    /// Multiply the slot-0 texture by the slot-1 texture x2 (grain layer of road-like shaders).
+    pub detail: bool,
 }
 
 /// How the fragment shader colours a mesh.
@@ -65,6 +67,7 @@ struct GpuMesh {
     bind_groups: Vec<wgpu::BindGroup>,
     cutout: bool,
     blend: bool,
+    detail: bool,
 }
 
 pub struct Scene {
@@ -73,6 +76,8 @@ pub struct Scene {
     pipeline: wgpu::RenderPipeline,
     pipeline_cutout: wgpu::RenderPipeline,
     pipeline_blend: wgpu::RenderPipeline,
+    pipeline_detail: wgpu::RenderPipeline,
+    pipeline_detail_cutout: wgpu::RenderPipeline,
     uniform_buf: wgpu::Buffer,
     uniform_bg: wgpu::BindGroup,
     tex_layout: wgpu::BindGroupLayout,
@@ -93,6 +98,7 @@ struct U { view_proj: mat4x4<f32>, params: vec4<f32> };
 @group(0) @binding(0) var<uniform> u: U;
 @group(1) @binding(0) var tex: texture_2d<f32>;
 @group(1) @binding(1) var samp: sampler;
+@group(1) @binding(2) var tex2: texture_2d<f32>;
 struct VOut { @builtin(position) p: vec4<f32>, @location(0) n: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) col: vec4<f32> };
 @vertex fn vs(
     @location(0) pos: vec3<f32>, @location(1) n: vec3<f32>, @location(2) uv: vec2<f32>, @location(3) col: vec4<f32>,
@@ -129,6 +135,21 @@ fn shade_blend(i: VOut) -> vec4<f32> {
     if (u.params.y > 0.5) { tint = i.col.rgb; }
     return vec4<f32>(c.rgb * tint * diff, c.a);
 }
+fn shade_detail(i: VOut, cutout: bool) -> vec4<f32> {
+    if (u.params.x < 1.5) { return shade(i, cutout); }
+    let n = normalize(i.n);
+    let l = normalize(vec3<f32>(0.4, 0.8, 0.5));
+    let diff = 0.25 + 0.75 * max(dot(n, l), 0.0);
+    let c = textureSample(tex, samp, i.uv);
+    if (cutout && c.a < 0.5) { discard; }
+    var rgb = c.rgb;
+    if (u.params.x < 2.5) { rgb = rgb * textureSample(tex2, samp, i.uv * 12.0).rgb * 2.0; }
+    var tint = vec3<f32>(1.0);
+    if (u.params.y > 0.5) { tint = i.col.rgb; }
+    return vec4<f32>(rgb * tint * diff, 1.0);
+}
+@fragment fn fs_detail(i: VOut) -> @location(0) vec4<f32> { return shade_detail(i, false); }
+@fragment fn fs_detail_cutout(i: VOut) -> @location(0) vec4<f32> { return shade_detail(i, true); }
 @fragment fn fs_blend(i: VOut) -> @location(0) vec4<f32> { return shade_blend(i); }
 @fragment fn fs(i: VOut) -> @location(0) vec4<f32> { return shade(i, false); }
 @fragment fn fs_cutout(i: VOut) -> @location(0) vec4<f32> { return shade(i, true); }
@@ -166,6 +187,16 @@ impl Scene {
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: true },
@@ -239,6 +270,8 @@ impl Scene {
         let pipeline = make_pipeline("fs", false);
         let pipeline_cutout = make_pipeline("fs_cutout", false);
         let pipeline_blend = make_pipeline("fs_blend", true);
+        let pipeline_detail = make_pipeline("fs_detail", false);
+        let pipeline_detail_cutout = make_pipeline("fs_detail_cutout", false);
         let sampler = d.create_sampler(&wgpu::SamplerDescriptor {
             address_mode_u: wgpu::AddressMode::Repeat,
             address_mode_v: wgpu::AddressMode::Repeat,
@@ -254,6 +287,8 @@ impl Scene {
             pipeline,
             pipeline_cutout,
             pipeline_blend,
+            pipeline_detail,
+            pipeline_detail_cutout,
             uniform_buf,
             uniform_bg,
             tex_layout,
@@ -285,6 +320,7 @@ impl Scene {
     /// Upload a mesh; returns its id for `render`.
     pub fn add_mesh(&mut self, r: &Renderer, m: &MeshData) -> usize {
         let d = &r.device;
+        let detail_view = m.slots[1].and_then(|k| self.textures.get(&k)).unwrap_or(&self.missing);
         let bind_groups = (0..SLOTS)
             .map(|s| {
                 let v = m.slots[s].and_then(|k| self.textures.get(&k)).unwrap_or(&self.missing);
@@ -294,6 +330,7 @@ impl Scene {
                     entries: &[
                         wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(v) },
                         wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                        wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(detail_view) },
                     ],
                 })
             })
@@ -313,6 +350,7 @@ impl Scene {
             bind_groups,
             cutout: m.cutout,
             blend: m.blend,
+            detail: m.detail,
         };
         match self.free_meshes.pop() {
             Some(id) => {
@@ -483,15 +521,17 @@ impl Scene {
             pass.set_bind_group(0, &self.uniform_bg, &[]);
             pass.set_vertex_buffer(1, self.instance_buf.slice(..));
             // Opaque meshes first, then alpha-tested ones.
-            for kind in 0..3 {
+            for kind in 0..5 {
                 pass.set_pipeline(match kind {
                     0 => &self.pipeline,
                     1 => &self.pipeline_cutout,
+                    2 => &self.pipeline_detail,
+                    3 => &self.pipeline_detail_cutout,
                     _ => &self.pipeline_blend,
                 });
                 for ((mesh, _), range) in draws.iter().zip(&ranges) {
                     let Some(Some(g)) = self.meshes.get(*mesh) else { continue };
-                    let this = if g.blend { 2 } else if g.cutout { 1 } else { 0 };
+                    let this = if g.blend { 4 } else if g.detail { 2 + g.cutout as i32 } else { g.cutout as i32 };
                     if this != kind {
                         continue;
                     }

@@ -347,6 +347,9 @@ struct Streamer {
 /// Shader ids (from the material's shader import) of vehicle body paint: the variant with a
 /// detail map first (AO in slot 2) and the one that starts with AO. LIKELY, seen on CARBB1GT.
 const PAINT_SHADER_WITH_DETAIL: u64 = 1459396746;
+/// Road-like shader: slot 1 is a grain layer that multiplies the base colour. LIKELY.
+const DETAIL_SHADER: u64 = 1337901917;
+const DETAIL_SHADER_2: u64 = 2393013115;
 const PAINT_SHADER_AO_FIRST: u64 = 22891915;
 
 fn is_paint_shader(s: u64) -> bool {
@@ -373,10 +376,30 @@ impl Streamer {
         if vehicle.is_some() && m.shader == Some(PAINT_SHADER_WITH_DETAIL) {
             slots[0] = slots[1];
         }
-        let vertices = (0..d.positions.len())
+        let mut vertices: Vec<Vertex> = (0..d.positions.len())
             .map(|i| Vertex { pos: d.positions[i], nrm: d.normals[i], uv: d.uvs[i], color: colour(i) })
             .collect();
-        MeshData { vertices, indices: d.indices.clone(), slots, cutout: m.cutout, blend: m.blend }
+        if std::env::var_os("BP_BIG_MESHES").is_some() && vehicle.is_none() {
+            let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+            for p in &d.positions {
+                lo = lo.min(Vec3::from(*p));
+                hi = hi.max(Vec3::from(*p));
+            }
+            if (hi - lo).max_element() > 100.0 {
+                eprintln!("bigmesh shader {:?} extent {:?} y {:.2}..{:.2} cutout={} blend={}", m.shader, (hi - lo).to_array(), lo.y, hi.y, m.cutout, m.blend);
+            }
+        }
+        if std::env::var_os("BP_SHADER_TINT").is_some() && vehicle.is_none() {
+            // debug: flat colour per shader id; prints the table as shaders are first seen
+            let sh = m.shader.unwrap_or(0);
+            let c = hash_colour((sh ^ (sh >> 8) ^ (sh >> 16)) as u8);
+            eprintln!("shader {sh} -> rgb {:?} blend={} cutout={}", &c[..3], m.blend, m.cutout);
+            for v in &mut vertices {
+                v.color = c;
+            }
+            slots = [Some(WHITE_TEXTURE), None, None, None];
+        }
+        MeshData { vertices, indices: d.indices.clone(), slots, cutout: m.cutout, blend: m.blend, detail: m.shader.is_some_and(|s| s == DETAIL_SHADER || s == DETAIL_SHADER_2 || s == 3299356349) && m.slots[1].is_some() && vehicle.is_none() }
     }
 
     /// Free least-recently-used models (and textures nothing else uses) when over budget.
@@ -1099,7 +1122,7 @@ fn soup_mesh(s: &collision_bp::Soup, mode: usize) -> MeshData {
             indices.extend([base, base + 1, base + 2]);
         }
     }
-    MeshData { vertices, indices, slots: [Some(WHITE_TEXTURE), None, None, None], cutout: false, blend: false }
+    MeshData { vertices, indices, slots: [Some(WHITE_TEXTURE), None, None, None], cutout: false, blend: false, detail: false }
 }
 
 /// Base ground for the world: the upward-facing collision triangles as plain asphalt, dropped a few
@@ -1132,7 +1155,7 @@ fn ground_mesh(s: &collision_bp::Soup) -> MeshData {
             indices.extend([base, base + 1, base + 2]);
         }
     }
-    MeshData { vertices, indices, slots: [Some(WHITE_TEXTURE), None, None, None], cutout: false, blend: false }
+    MeshData { vertices, indices, slots: [Some(WHITE_TEXTURE), None, None, None], cutout: false, blend: false, detail: false }
 }
 
 fn parse_pair(s: &str) -> Option<(f32, f32)> {

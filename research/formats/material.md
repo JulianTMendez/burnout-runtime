@@ -28,3 +28,8 @@ Known gaps: no wheels (`WHEELS/`), no shader emulation, mip 0 only, no alpha han
 - **Vehicle vertex colours are not tints.** Multiplying them over the textures gives rainbow noise (per-vertex data of unknown meaning, maybe paint/damage masks). The viewer ignores them for vehicles.
 - **Body paint.** Shader 1459396746 (slots: 1024^2 DXT5 detail/normal-like map with hatch pattern, 1024x512 AO, 256^2 DXT5, 1024x512 DXT1) and shader 22891915 (AO first). Paint colour is not in any texture; the viewer draws `--paint r,g,b` (default red) x the AO map. Shader ids are from CARBB1GT only (LIKELY for other cars).
 - Debug: `BP_DUMP_MATERIALS=1` prints shader id and slot textures (format, size) for every material loaded; `bp-texid --out dir <hex ids>` dumps textures from anywhere in the install as PNG.
+
+## Ground/road detail layer and the "blurry ground" (viewer)
+- Road-like shaders 1337901917 and 2393013115 (5 slots) and the pavement shader 3299356349 (colour 512^2 + grain 256^2) carry a grain texture in slot 2; the viewer multiplies slot 1 by slot 2 (x2) with the grain UV scaled x12 (HEURISTIC: the real UV set / tiling constant is undecoded; only one UV set is read). Extra Bgra8 slots on the road shader (2048x512, 512x512) are two-channel normal-like maps, not used.
+- The mottled light-grey ground around the start point is shader 3051074708: ONE 256^2 texture, no grain layer. It is drawn as authored here; if the original looks different there, the difference is a missing shader input (lightmap or constant) rather than a wrong texture.
+- Debug env vars in `bp-viewer`: `BP_SHADER_TINT=1` flat-colours meshes by shader id (prints the table), `BP_BIG_MESHES=1` prints meshes over 100 m, `BP_DUMP_MATERIALS=1` prints materials.
