@@ -17,6 +17,8 @@ pub mod boost;
 pub mod car;
 pub mod crash;
 pub mod drift;
+pub mod engine;
+pub mod wheels;
 pub mod suspension;
 
 use boost::{BoostContext, BoostParams, BoostState};

@@ -12,13 +12,13 @@ contacts (traction lines, above-ground ray) -> air stats -> slam/shunt -> road n
 |---|---|---|
 | 1 | rigid body (forces, impulses, integration, box inertia) | done (`body.rs`) |
 | 1 | road contact by traction lines; suspension springs, wheel seating, mass distribution, post-simulation repair, hard-landing stabiliser | done (`suspension.rs`), tested |
-| 2 | wheels: spin integration, brakes, handbrake lock, differential limiting, wheel inertia | todo |
-| 3 | tyre friction (`HandleWheelPairFriction`, grip curves, friction cone, surface grip) | todo |
-| 4 | engine + gearbox + forces onto the wheels | todo |
-| 5 | steering angle and control shaping | todo |
-| 6 | downforce, linear drag, surface drag/roughness | todo |
+| 2 | wheels: spin integration, brakes, handbrake lock, differential limiting, wheel inertia | done (`wheels.rs`, `Car::update_wheels`) |
+| 3 | tyre friction (`HandleWheelPairFriction`, grip curves, friction cone) | done; surface tables assumed plain asphalt (UNKNOWN) |
+| 4 | engine + gearbox + flywheel + clutch + forces onto the wheels | done (`engine.rs`) |
+| 5 | steering angle and control shaping | simple rate model when no drift model; drift steering via `drift.rs` |
+| 6 | downforce, linear drag | done; surface drag/roughness tables UNKNOWN (treated as zero) |
 | 7 | air behaviour (take-off damping, air ram), water | todo |
-| 8 | connect drift, boost, crash response to the new car | todo (they currently drive the old `Sim`) |
+| 8 | connect drift, boost, crash response to the new car | drift + boost connected in `Car::step`; crash response still on the old `Sim` |
 | 9 | viewer switch-over, delete placeholder `Sim` | todo |
 
 ## Stage 1 notes (STRONG unless marked)
@@ -35,3 +35,10 @@ contacts (traction lines, above-ground ray) -> air stats -> slam/shunt -> road n
 - Dropped coupe settles at rest height 0.7190 m with every wheel exactly at its streamed position (spring equilibrium k p = m g) and level.
 - A 10 degree ramp tilts the car by 10.00 degrees.
 - Fall from 3 m does not bottom out or gain energy; runs are bit-for-bit deterministic.
+
+## Stage 2-4 notes
+- Wheels: spin integrates the torque accumulator through an inertia of 30 (200 in a burnout, 0 when locked by the handbrake); brake deceleration 1000 x factor, freewheel 500 when the gas is released; a brake with enough capacity (factor x 100 >= angular momentum) stops the wheel dead; rev limit from the engine's rev limiter mapped through the current gear (10000 for undriven axles); rear differential clamps both spins to +-10 % of their mean.
+- Braking factor: running brake scale ramps up with the pedal (`TimeForFullBrake`), then the `BrakeScaleToFactor` Bezier; the "magic brake" force `-factor * mass * blend * sign(speed) * clamp01(|v_fwd|)` along the body z axis is applied directly; the driven axle gets a reduced factor above 60 mph.
+- Tyre friction per wheel: contact frame from the road normal and the pair's roll direction; slip `(wheelSurfaceSpeed - vLong) / max(|vLong|, 1)`; load `m_wheel g n_y`; grip curves (drift curve while drifting); friction cone `min(mu (N + downforce), adhesive limit)` with a static -> dynamic latch; reaction on the body is applied at the wheel's rest x/z with the body-roll height offsets. Wheel pairs are solved rear, drain, front, drain.
+- Engine: measured against the model's own expectations only (shape of the torque curve, gear selection, rev limiter). The gear-hunting at launch (1 <-> 2) comes straight from the documented rules (flywheel is dragged to the wheel speed by `TransmissionEfficiency x clutch` every step, then the gear-down hysteresis fires); whether the retail game hunts the same way is UNKNOWN.
+- Headline numbers of the coupe test car (placeholder engine, tyres with the retail static mu of 3.1): 0-60 mph 3.3 s, reaches the 170 mph speed cap (the engine drive is cut above `MaxSpeed`), stops from 30 m/s in 4.75 s, settles level on flat ground and on an 8 degree ramp. These are NOT validated against the retail game.
