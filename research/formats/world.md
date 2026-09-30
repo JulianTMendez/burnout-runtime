@@ -21,7 +21,7 @@ Evidence: 81,469 instances plotted give a map-shaped point cloud; a 150 m region
 ## Not decoded yet
 - 0x10011 (174 records of 0x50 bytes: a 3x4 transform plus `{6, 0x6e060, 0xc0ffff, 0}`), no model imports: probably instances referencing entries in 0x10010's model table by index.
 - 0x10010 (49 imports: 13 local models, 36 external), 0x10016 (boxes / paths?), `WORLDCOL.BIN`, `PVS.BNDL`.
-- Road surface / terrain: large white slabs in the render are ground pieces whose sampler slot 1 is not the diffuse or whose texture is white; not investigated. Big quads with far-flung vertices also show up (a green plane in TRK_UNIT100 spans a large area).
+- Base terrain / asphalt: with the white proxy slabs hidden, roads show only their decal layer (markings) over nothing, and there is no ground between roads; where the real ground comes from is UNKNOWN. A very large green plane appears in TRK_UNIT100 (a huge quad spanning hundreds of metres) - unexplained.
 - Streaming rules, LOD switching, visibility.
 
 ## Streaming viewer (implemented)
@@ -29,5 +29,4 @@ Evidence: 81,469 instances plotted give a map-shaped point cloud; a 150 m region
 Measured (RTX 2060, release build, `--autofly`): flying 6 km across the city at 150 m/s in 40 s gives median frame 6.9 ms (vsync-capped), p99 8.5-10 ms, occasional single-frame hitches up to 100 ms when a large model loads; a 200 MB budget evicted 266 of 655 loaded models and held residency at 175 MB. A 40 s default-budget flight only ever needed ~200 MB.
 Meshes whose first texture is a tiny pure-white swatch (308 meshes in a 150 m sample) are hidden by default: they are proxy slabs hiding the real road surface (`--show-white` to keep). Textures whose alpha is partly clear are alpha-tested (foliage, fences); HEURISTIC, since some textures store other data in alpha.
 
-## Older viewer note
-`bp-viewer --region x,z,radius` (world metres) loads and draws all instances of all units in range (each instance's geometry is duplicated; fine for a few hundred instances, not for the whole city). `F` toggles a fly camera (WASD, Q/E down/up, Shift fast, drag to look). 
+Controls: `F` toggles the fly camera (WASD, Q/E down/up, Shift fast, drag to look), `G`/`N`/`1-4` shading modes, `V` vertex colours, `[`/`]` LOD bias.
