@@ -8,6 +8,7 @@ Confidence: CONFIRMED (validated on real data) / STRONG / LIKELY / UNKNOWN.
 | Endianness | STRONG | Inferred from version word (== 2). PC little-endian; X360/PS3 big-endian per public docs. |
 | Resource ids | LIKELY | 64-bit; believed to be a hash of the resource name (community docs). Unverified here. |
 | Resource type table (68 ids) | STRONG for the rendering chain, LIKELY elsewhere | `formats/resource_types.md` |
-| Texture pixel format, vertex/index layouts, material params, world placement, collision, vehicle attributes | UNKNOWN | blocks located, contents not decoded |
+| Texture (type 0x00): header, BC1/BC3/BGRA8, cube flag | STRONG | `formats/texture.md` |
+| Mip padding rule, vertex/index layouts, material params, world placement, collision, vehicle attributes | UNKNOWN | blocks located, contents not decoded |
 
 Reference sources to consult (priority per brief): PC executable; existing community BundleV2 tools (Bundle Manager); public Burnout modding docs; runtime observation. Record evidence per item in `research/<area>/`.

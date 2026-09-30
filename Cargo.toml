@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/platform", "crates/bundle", "crates/renderer", "crates/app", "crates/tools"]
+members = ["crates/platform", "crates/bundle", "crates/bp_texture", "crates/renderer", "crates/app", "crates/tools"]
 
 [workspace.package]
 version = "0.1.0"
@@ -25,5 +25,7 @@ wgpu = "26"
 pollster = "0.4"
 glam = "0.30"
 bundle = { path = "crates/bundle" }
+bp_texture = { path = "crates/bp_texture" }
+png = "0.17"
 platform = { path = "crates/platform" }
 renderer = { path = "crates/renderer" }

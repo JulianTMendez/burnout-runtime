@@ -10,6 +10,7 @@ Last updated: 2026-09-30
 - `bp-bundle list|info|extract`: BundleV2 reader (header, entries, zlib blocks, imports, endian detection).
 
 ## Partially working
+- Phase 4: textures decode (6263/6263, verified visually on 2). `bp-tex` dumps PNGs. Interactive wgpu viewer and mip layout still to do. See research/formats/texture.md.
 - Phase 3 started: type-id catalog and import-graph tools (`bp-bundle catalog|deps`); rendering chain Model->Renderable->Material->TextureState->Texture confirmed. See research/formats/resource_types.md.
 - `bp-bundle verify` passes on all 1951 bundles in `D:/recomp/build/game_official` (see research/formats/bundlev2.md); container layout is STRONG on X360, retail PC still unseen.
 - BundleV2 layout is LIKELY only. It comes from public docs plus a diagnostic script in the sibling decomp workspace, and has been tested against **synthetic** bundles we wrote ourselves. That proves parser self-consistency, not format correctness.
@@ -26,4 +27,4 @@ See `research/UNKNOWN.md`. Highlights: real bundle validation, the original's si
 1. Obtain the install; run `bp-info --list-bundles`, record exe hash in `KNOWN_EXES`.
 2. Validate `bp-bundle` across every bundle; fix header/entry layout per real data; compare against a community tool (Bundle Manager).
 3. Phase 3: world = `TRK_UNIT*_GR.BNDL` (369 units) + `WORLDCOL.BIN`; decode their unknown types.
-4. Phase 4: texture viewer.
+4. Phase 4: wgpu texture viewer + mip layout. Then Phase 5: decode 0x0c/0x0a meshes.
