@@ -12,13 +12,13 @@ Last updated: 2026-09-30
 ## Partially working
 - `bp-bundle verify` passes on all 1951 bundles in `D:/recomp/build/game_official` (see research/formats/bundlev2.md); container layout is STRONG on X360, retail PC still unseen.
 - BundleV2 layout is LIKELY only. It comes from public docs plus a diagnostic script in the sibling decomp workspace, and has been tested against **synthetic** bundles we wrote ourselves. That proves parser self-consistency, not format correctness.
-- Version detection: `KNOWN_EXES` is empty. Installs report `UNVERIFIED` until a real hash is recorded.
+- Version detection: one exe hash recorded (dev install); its provenance is not independently established.
 
 ## Unknown
 See `research/UNKNOWN.md`. Highlights: real bundle validation, the original's sim rate, which bundle holds Paradise City, mesh/material/texture layouts.
 
 ## Blocked
-- **No PC Ultimate Box install on this machine** (searched default Steam/EA paths and D:\SteamLibrary). Everything needing real data (Phases 1 verification onward, 2 acceptance, 3+) is blocked on this.
+- (Resolved) Retail PC install at `D:\Games\Burnout Paradise`: 2693 bundles, platform 1, all parse (219,836 resources, 0 failures). Community-tool comparison (Phase 2 acceptance) still outstanding.
 - Not yet tried: whether `D:\recomp` holds usable PC-format bundles (its build output is a decomp-produced platform id 4, not retail).
 
 ## Next

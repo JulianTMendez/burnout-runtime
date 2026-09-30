@@ -1,6 +1,8 @@
 # BundleV2
 
-Confidence: STRONG for the container layout; still UNVERIFIED for retail PC (platform id for retail PC unseen).
+Confidence: STRONG (X360 and retail PC). Retail PC is platform id 1.
+
+Retail PC validation 2026-09-30 (`D:/Games/Burnout Paradise`): 2693 bundles (2324 zlib-compressed, 369 not), 219,836 resources, 0 failures, 68 distinct type ids. Still outstanding: comparison with a community tool.
 
 Validation 2026-09-30 (`bp-bundle verify D:/recomp/build/game_official`): 1951 bundles, 363,775 resources, 0 failures. Every block decoded to exactly its declared size and every import table stayed in bounds.
 - 6 files are platform 2 (X360 originals, big-endian; 5 zlib-compressed, 1 not). This is the strongest evidence: real console data confirms header, entry offsets, size words, zlib blocks and BE detection.

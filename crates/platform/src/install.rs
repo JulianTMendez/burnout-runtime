@@ -13,7 +13,13 @@ use std::path::{Path, PathBuf};
 
 /// (sha256 hex lowercase, human label). Fill from `bp-info` output on a
 /// verified install.
-pub const KNOWN_EXES: &[(&str, &str)] = &[];
+pub const KNOWN_EXES: &[(&str, &str)] = &[(
+    "5e1a135a3cc20bd24b22f8fdd13d5cee4c2fcf386a5d741e3f3f8f97c8f5ae36",
+    "BurnoutParadise.exe, 12835656 bytes (observed on dev install 2026-09-30; provenance of this build not independently established)",
+)];
+
+/// Third-party tool folders that hold modified copies of game files.
+const SKIP_DIRS: &[&str] = &["DLC Unlocker"];
 
 const EXE_NAMES: &[(&str, ExeKind)] = &[
     ("BurnoutParadise.exe", ExeKind::UltimateBox),
@@ -68,6 +74,7 @@ pub fn candidate_roots() -> Vec<PathBuf> {
         r"C:\Program Files (x86)\Steam\steamapps\common",
         r"C:\Program Files\Steam\steamapps\common",
         r"D:\SteamLibrary\steamapps\common",
+        r"D:\Games",
         r"C:\Program Files (x86)\Origin Games",
         r"C:\Program Files\EA Games",
         r"C:\Program Files (x86)\EA Games",
@@ -123,7 +130,12 @@ fn walk(dir: &Path, out: &mut Vec<(PathBuf, u64)>) {
     for e in rd.flatten() {
         let p = e.path();
         match e.metadata() {
-            Ok(m) if m.is_dir() => walk(&p, out),
+            Ok(m) if m.is_dir() => {
+                let skip = p.file_name().and_then(|n| n.to_str()).is_some_and(|n| SKIP_DIRS.contains(&n));
+                if !skip {
+                    walk(&p, out)
+                }
+            }
             Ok(m) => out.push((p, m.len())),
             Err(_) => {}
         }
