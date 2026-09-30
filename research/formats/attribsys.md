@@ -28,7 +28,7 @@ The game's attribute *schema* (class definitions: attribute-name hash -> byte of
 
 Type hashes seen: float (`0xE22228FBB3C209D8`) and a 16-byte vector (`0xCB7B1768F538EDB2`). Integer fields (e.g. `BoostRule`) share the 4-byte slot.
 
-Still unnamed (offset known): steering 8 fields (0x18-0x34; values 4, 0.2, 1, 0.1, 1, 1, 20, 0.5 on the reference car), drift 5 (0x40, 0x5C, 0x64, 0x70 and one more; e.g. 0.3, 0.05, 0.05, 0.3), boost 4 (0x30-0x3C), collision 1 (16-byte vector at 0x0). Roles for these can be guessed from the lane names in the decomp's packed structs (e.g. `TorqueKickFromGasLetOff`, `DriftPushTime`, `MaxPowerSlideFactor`) but are not proven.
+Still unnamed (offset known): steering 8 fields (0x18-0x34; values 4, 0.2, 1, 0.1, 1, 1, 20, 0.5 on the reference car), drift 4 (0x5C, 0x64, 0x70 and one more; e.g. 0.05, 0.05, 0.3), boost 4 (0x30-0x3C), collision 1 (16-byte vector at 0x0). Roles for these can be guessed from the lane names in the decomp's packed structs (e.g. `TorqueKickFromGasLetOff`, `DriftPushTime`, `MaxPowerSlideFactor`) but are not proven.
 
 ### Corrections made possible by the schema
 - `DrivingMass` = base 0x104 and `MaxSpeed` = 0xA8 (both earlier statistical guesses, now confirmed by name).

@@ -14,7 +14,7 @@ Confidence: CONFIRMED (validated on real data) / STRONG / LIKELY / UNKNOWN.
 | Vehicle ids, vehicle list, wheels | STRONG (ids, wheel names), LIKELY (placement) | `formats/vehicle.md` |
 | World instance list (0x23), track units | LIKELY, verified visually | `formats/world.md` |
 | World collision (PolygonSoupList 0x43) | STRONG geometry, UNKNOWN property bits | `formats/collision.md` |
-| AttribSys vault (0x1C), all eight vehicle-physics records | STRONG container; field names/offsets CONFIRMED for 155/172 fields (exact hashes); 17 names + drift/boost semantics UNKNOWN | `formats/attribsys.md` |
+| AttribSys vault (0x1C), all eight vehicle-physics records | STRONG container; field names/offsets CONFIRMED for 155/172 fields (exact hashes); 17 names UNKNOWN (steering 8, drift 4, boost 4, collision 1) | `formats/attribsys.md` |
 | Mip padding rule, vertex/index layouts, material params, world placement, collision, vehicle attributes | UNKNOWN | blocks located, contents not decoded |
 
 Reference sources to consult (priority per brief): PC executable; existing community BundleV2 tools (Bundle Manager); public Burnout modding docs; runtime observation. Record evidence per item in `research/<area>/`.
