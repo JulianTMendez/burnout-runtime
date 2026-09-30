@@ -143,6 +143,7 @@ impl DeformState {
             })
             .collect();
         st.update_driven();
+        st.sim.exhausts = st.spec.parts.iter().filter(|p| matches!(p.part_type, 84 | 85)).count();
         st
     }
 
@@ -153,6 +154,7 @@ impl DeformState {
         }
         self.peak_impulse.iter_mut().for_each(|p| *p = 0.0);
         self.sim.reset();
+        self.sim.exhausts = self.spec.parts.iter().filter(|p| matches!(p.part_type, 84 | 85)).count();
         for (d, s) in self.driven.iter_mut().zip(&self.spec.driven) {
             d.pos = s.initial_position;
         }

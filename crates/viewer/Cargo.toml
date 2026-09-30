@@ -27,3 +27,4 @@ bp_deform.workspace = true
 bp_world.workspace = true
 collision_bp.workspace = true
 vehicle_sim.workspace = true
+rodio = { version = "0.22.2", default-features = false, features = ["playback"] }

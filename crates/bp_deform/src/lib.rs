@@ -466,7 +466,7 @@ impl DeformationSpec {
             camera_locators: vec![],
             light_locators: vec![],
             handling_body_dimensions: [1.0; 3],
-            wheels: std::array::from_fn(|_| WheelSpec { position: [0.0; 3], scale: [1.0; 3], tag_point_index: 0 }),
+            wheels: std::array::from_fn(|_| WheelSpec { position: [0.0; 3], scale: [1.0; 3], tag_point_index: -1 }),
             car_to_handling: [[0.0; 4]; 4],
             spec_id: 0,
             num_vehicle_bodies: 0,

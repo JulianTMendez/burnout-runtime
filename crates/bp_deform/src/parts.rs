@@ -30,6 +30,11 @@ const RESOLVE_FALLOFF_SCALE: f32 = 3.0;
 const ANGULAR_DECAY: f32 = 0.99;
 const ANGULAR_VELOCITY_FOR_DETACH: f32 = 8.0;
 const MAX_PHYSICAL_PARTS: usize = 20;
+/// The two exhaust parts: the car always keeps one.
+fn is_structural(part_type: i32) -> bool {
+    matches!(part_type, 84 | 85)
+}
+
 /// Part types whose detachment is held to the tougher impulse band.
 fn toughened(part_type: i32) -> bool {
     matches!(part_type, 1 | 2 | 26..=29 | 108..=115)
@@ -70,10 +75,61 @@ pub struct FreeBody {
     pub rot: Mat3,
     pub lin: Vec3,
     pub ang: Vec3,
-    /// Box corners relative to the part origin in the body axes at detach time.
-    pub corners: [Vec3; 8],
+    /// Contact points relative to the body origin in the car axes at detach time.
+    pub corners: Vec<Vec3>,
     pub inv_inertia: Vec3,
     pub resting: f32,
+    pub mass: f32,
+    pub drag: f32,
+    pub max_lin: f32,
+    pub max_ang: f32,
+    pub restitution: f32,
+    pub contact_radius: f32,
+    /// Seconds since it came off (it ignores the car for a moment so it can clear it).
+    pub age: f32,
+}
+
+/// The car as a box that loose parts bounce off.
+#[derive(Debug, Clone, Copy)]
+pub struct CarObstacle {
+    pub frame: CarFrame,
+    pub half: Vec3,
+}
+
+const CAR_CONTACT_GRACE: f32 = 0.4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GlassState {
+    Intact,
+    Cracked,
+    Smashed,
+}
+
+/// Sum of squared point displacements above which a pane cracks / smashes.
+const GLASS_CRACK_SUM_SQ: f32 = 1.0e-6 * 4.0;
+const GLASS_SMASH_SUM_SQ: f32 = 0.0025 * 4.0;
+const MAX_TWIST_ANGLE: f32 = 1.57;
+const MIN_SPEED_FOR_WHEEL_DETACH: f32 = 8.9408;
+const MAX_BUCKLE_ANGLE: f32 = 0.2;
+const TWIST_DIRECTIONS: [f32; 4] = [1.0, -1.0, 1.0, -1.0];
+const WHEEL_MASS: f32 = 10.0;
+
+#[derive(Debug, Clone)]
+pub struct WheelRuntime {
+    pub twisted: bool,
+    pub twist_limit: f32,
+    pub twist: f32,
+    pub detached: bool,
+    pub free: Option<FreeBody>,
+}
+
+/// How a still-attached wheel should be drawn while the car is being wrecked.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WheelVisual {
+    /// Hub shift from the streamed position (handling frame, x and z follow the tag point).
+    pub shift: Vec3,
+    pub twist: f32,
+    pub buckle: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -108,6 +164,12 @@ pub struct PartSim {
     pub render_origin: Vec3,
     pub ang_sum: f32,
     pub physical: usize,
+    pub glass: Vec<GlassState>,
+    pub wheels: [WheelRuntime; 4],
+    /// Exhaust (structural) parts still on; the last one is never shed.
+    pub exhausts: usize,
+    /// Shut-down rivals: keep this many panels hinged loose.
+    pub force_hinging: usize,
     rng: u64,
 }
 
@@ -119,13 +181,29 @@ impl std::fmt::Debug for PartSim {
 
 impl Clone for PartSim {
     fn clone(&self) -> Self {
-        PartSim { runtime: self.runtime.clone(), geometry: self.geometry.clone(), render_origin: self.render_origin, ang_sum: self.ang_sum, physical: self.physical, rng: self.rng }
+        PartSim {
+            runtime: self.runtime.clone(),
+            geometry: self.geometry.clone(),
+            render_origin: self.render_origin,
+            ang_sum: self.ang_sum,
+            physical: self.physical,
+            glass: self.glass.clone(),
+            wheels: self.wheels.clone(),
+            exhausts: self.exhausts,
+            force_hinging: self.force_hinging,
+            rng: self.rng,
+        }
     }
 }
 
 impl PartSim {
     pub fn new(parts: usize) -> Self {
+        let wheel = || WheelRuntime { twisted: false, twist_limit: 0.0, twist: 0.0, detached: false, free: None };
         PartSim {
+            exhausts: 0,
+            force_hinging: 0,
+            glass: Vec::new(),
+            wheels: [wheel(), wheel(), wheel(), wheel()],
             runtime: (0..parts)
                 .map(|_| PartRuntime {
                     state: PartState::Attached,
@@ -161,7 +239,11 @@ impl PartSim {
     pub fn reset(&mut self) {
         let n = self.runtime.len();
         let (geometry, origin) = (std::mem::take(&mut self.geometry), self.render_origin);
+        let glass = self.glass.len();
+        let force = self.force_hinging;
         *self = PartSim::new(n);
+        self.force_hinging = force;
+        self.glass = vec![GlassState::Intact; glass];
         self.geometry = geometry;
         self.render_origin = origin;
     }
@@ -266,6 +348,10 @@ impl DeformState {
         if self.sim.physical >= MAX_PHYSICAL_PARTS || self.spec.parts[part].mesh_id < 0 {
             return;
         }
+        let structural = is_structural(self.spec.parts[part].part_type);
+        if structural && self.sim.exhausts <= 1 && hang_tag.is_none() {
+            return; // the last exhaust may swing but never comes off
+        }
         let Some(geo) = self.sim.geometry[part].clone() else { return };
         let origin_model = geo.placement.w_axis.truncate();
         let local = origin_model - self.sim.render_origin;
@@ -288,6 +374,9 @@ impl DeformState {
             }
             None => {
                 self.make_free(part, car, vel, car.ang, car_to_world(car, self.sim.render_origin) * geo.placement);
+                if structural {
+                    self.sim.exhausts = self.sim.exhausts.saturating_sub(1);
+                }
             }
         }
         events.push(PartEvent { part, part_type, hinged: hang_tag.is_some(), position: world_pos });
@@ -298,7 +387,7 @@ impl DeformState {
         let (lo, hi) = geo.bounds.unwrap_or((Vec3::splat(-0.3), Vec3::splat(0.3)));
         let lin_part = Mat3::from_mat4(geo.placement);
         let origin = Vec3::ZERO; // part-local origin
-        let mut corners = [Vec3::ZERO; 8];
+        let mut corners = vec![Vec3::ZERO; 8];
         for (i, c) in corners.iter_mut().enumerate() {
             let p = Vec3::new(if i & 1 == 0 { lo.x } else { hi.x }, if i & 2 == 0 { lo.y } else { hi.y }, if i & 4 == 0 { lo.z } else { hi.z });
             *c = lin_part * (p - origin);
@@ -310,7 +399,7 @@ impl DeformState {
         let pos = base.w_axis.truncate();
         let rt = &mut self.sim.runtime[part];
         rt.state = PartState::Detached;
-        rt.free = Some(FreeBody { pos0: pos, rot0: car.rot, base, pos, rot: car.rot, lin, ang, corners, inv_inertia: Vec3::ONE / inertia, resting: 0.0 });
+        rt.free = Some(FreeBody { pos0: pos, rot0: car.rot, base, pos, rot: car.rot, lin, ang, corners, inv_inertia: Vec3::ONE / inertia, resting: 0.0, mass: PART_MASS, drag: PART_DRAG, max_lin: PART_MAX_SPEED, max_ang: PART_MAX_SPEED, restitution: 0.3, contact_radius: 0.05, age: 0.0 });
     }
 
     /// One step of the part model after this step's impulses were applied: detachment tests,
@@ -326,13 +415,19 @@ impl DeformState {
                 }
             }
         }
+        // 1b. shut-down rivals keep a budget of panels hanging loose
+        self.forced_hinging(car, &mut events);
         // 2. violent spinning shakes random jointed panels loose
         self.spinning_detachment(car, crashing, dt, &mut events);
         // 3. hinges swing; 4. hinges may break away
         for part in 0..n {
             if self.sim.runtime[part].state == PartState::Hinged {
                 self.update_hinge(part, car, dt, world);
-                if self.test_joint_for_breaking(part, car) {
+                let structural = is_structural(self.spec.parts[part].part_type);
+                if (!structural || self.sim.exhausts > 1) && self.test_joint_for_breaking(part, car) {
+                    if structural {
+                        self.sim.exhausts = self.sim.exhausts.saturating_sub(1);
+                    }
                     let base = self.part_world_matrix(part, car).unwrap_or(Mat4::IDENTITY);
                     let detach_vel = {
                         let pos = base.w_axis.truncate();
@@ -347,6 +442,31 @@ impl DeformState {
         }
         self.peak_impulse.iter_mut().for_each(|p| *p = 0.0);
         events
+    }
+
+    fn hinged_count(&self) -> usize {
+        self.sim.runtime.iter().filter(|r| r.state == PartState::Hinged).count()
+    }
+
+    fn forced_hinging(&mut self, car: &CarFrame, events: &mut Vec<PartEvent>) {
+        if self.sim.physical >= MAX_PHYSICAL_PARTS || self.sim.force_hinging <= self.hinged_count() {
+            return;
+        }
+        let draw = (self.sim.rand() % 11) as usize;
+        let jointed: Vec<usize> = (0..self.spec.parts.len())
+            .filter(|&p| self.sim.runtime[p].state == PartState::Attached && !self.spec.parts[p].joints.is_empty() && self.sim.geometry[p].is_some())
+            .collect();
+        let Some(&part) = jointed.get(draw) else { return };
+        let joints = self.spec.parts[part].joints.len() as u32;
+        let target = (self.sim.rand() % joints.max(1)) as i32;
+        let p = &self.spec.parts[part];
+        let tag = (0..p.num_tags as usize).find(|&k| self.spec.tags[p.first_tag as usize + k].joint_index as i32 == target).unwrap_or(0);
+        self.detach_part(part, Some(tag), car, events);
+    }
+
+    /// Keep `n` panels hinged loose (set for rivals that were shut down).
+    pub fn set_force_hinging(&mut self, n: usize) {
+        self.sim.force_hinging = n;
     }
 
     fn spinning_detachment(&mut self, car: &CarFrame, crashing: bool, dt: f32, events: &mut Vec<PartEvent>) {
@@ -477,64 +597,251 @@ impl DeformState {
         brk
     }
 
-    /// Advance the free (detached) parts: gravity, drag and bouncing on the world.
-    pub fn step_free_parts(&mut self, dt: f32, world: &dyn Fn(Vec3, f32) -> Vec<(Vec3, Vec3, f32)>) {
+    /// Advance the free (detached) parts and wheels: gravity, drag and bouncing on the world.
+    pub fn step_free_parts(&mut self, dt: f32, car: Option<&CarFrame>, world: &dyn Fn(Vec3, f32) -> Vec<(Vec3, Vec3, f32)>) {
+        let obstacle = car.map(|c| CarObstacle { frame: *c, half: v(self.spec.handling_body_dimensions) });
         for rt in &mut self.sim.runtime {
-            let Some(f) = rt.free.as_mut() else { continue };
-            f.lin.y -= GRAVITY * dt;
-            f.lin *= 1.0 - PART_DRAG;
-            f.ang *= 1.0 - PART_DRAG;
-            if f.lin.length() > PART_MAX_SPEED {
-                f.lin = f.lin.normalize() * PART_MAX_SPEED;
-            }
-            if f.ang.length() > PART_MAX_SPEED {
-                f.ang = f.ang.normalize() * PART_MAX_SPEED;
-            }
-            for _ in 0..2 {
-                let inv_world = |w: Vec3, rot: Mat3, inv: Vec3| rot * ((rot.transpose() * w) * inv);
-                for c in f.corners {
-                    let r = f.rot * f.rot0.transpose() * c;
-                    let wp = f.pos + r;
-                    for (_, n, depth) in world(wp, 0.05) {
-                        let vel = f.lin + f.ang.cross(r);
-                        let vn = vel.dot(n);
-                        if vn < 0.0 {
-                            let rot_term = n.dot(inv_world(r.cross(n), f.rot, f.inv_inertia).cross(r));
-                            let denom = 1.0 / PART_MASS + rot_term;
-                            let j = -(1.0 + 0.3) * vn / denom;
-                            f.lin += n * (j / PART_MASS);
-                            f.ang += inv_world(r.cross(n * j), f.rot, f.inv_inertia);
-                            // Coulomb friction along the slip direction
-                            let vel = f.lin + f.ang.cross(r);
-                            let tangent = vel - n * vel.dot(n);
-                            let tl = tangent.length();
-                            if tl > 1e-4 {
-                                let t = tangent / tl;
-                                let jt = (tl / (1.0 / PART_MASS + t.dot(inv_world(r.cross(t), f.rot, f.inv_inertia).cross(r)))).min(0.4 * j);
-                                f.lin -= t * (jt / PART_MASS);
-                                f.ang -= inv_world(r.cross(t * jt), f.rot, f.inv_inertia);
-                            }
-                        }
-                        f.pos += n * (depth * 0.5).min(0.05);
-                    }
-                }
-            }
-            f.pos += f.lin * dt;
-            // rotate by the angular velocity (first order, then re-orthonormalise)
-            let w = f.ang * dt;
-            let angle = w.length();
-            if angle > 1e-7 {
-                f.rot = Mat3::from_axis_angle(w / angle, angle) * f.rot;
-                let z = f.rot.z_axis.normalize();
-                let y = (f.rot.y_axis - z * f.rot.y_axis.dot(z)).normalize();
-                f.rot = Mat3::from_cols(y.cross(z), y, z);
-            }
-            f.resting = if f.lin.length() < 0.2 && f.ang.length() < 0.3 { f.resting + dt } else { 0.0 };
-            if f.resting > 1.0 {
-                f.lin = Vec3::ZERO;
-                f.ang = Vec3::ZERO;
+            if let Some(f) = rt.free.as_mut() {
+                step_free_body(f, dt, world, obstacle.as_ref());
             }
         }
+        for w in &mut self.sim.wheels {
+            if let Some(f) = w.free.as_mut() {
+                step_free_body(f, dt, world, obstacle.as_ref());
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- glass
+
+    /// Re-evaluate every glass pane from the displacement of its four points; returns the panes
+    /// whose state changed.
+    pub fn update_glass(&mut self) -> Vec<(usize, GlassState)> {
+        if self.sim.glass.len() != self.spec.glass.len() {
+            self.sim.glass = vec![GlassState::Intact; self.spec.glass.len()];
+        }
+        let mut changed = Vec::new();
+        for (i, pane) in self.spec.glass.iter().enumerate() {
+            let mut sum = 0.0;
+            for k in 0..4 {
+                let idx = pane.point_index[k].max(0) as usize;
+                let d = if pane.skin_to_control_point[k] {
+                    if idx >= self.spec.tags.len() {
+                        continue;
+                    }
+                    v(self.tag_position(idx)) - v(self.spec.tags[idx].initial_position)
+                } else {
+                    if idx >= self.spec.driven.len() {
+                        continue;
+                    }
+                    v(self.driven_position(idx)) - v(self.spec.driven[idx].initial_position)
+                };
+                sum += d.length_squared();
+            }
+            let st = &mut self.sim.glass[i];
+            if *st != GlassState::Smashed && sum > GLASS_SMASH_SUM_SQ {
+                *st = GlassState::Smashed;
+                changed.push((i, *st));
+            } else if *st == GlassState::Intact && sum > GLASS_CRACK_SUM_SQ {
+                *st = GlassState::Cracked;
+                changed.push((i, *st));
+            }
+        }
+        changed
+    }
+
+    pub fn glass_state(&self, pane: usize) -> GlassState {
+        self.sim.glass.get(pane).copied().unwrap_or(GlassState::Intact)
+    }
+
+    /// Model-space centre of a pane at rest.
+    pub fn glass_centre(&self, pane: usize) -> Vec3 {
+        let p = &self.spec.glass[pane];
+        let mut sum = Vec3::ZERO;
+        for k in 0..4 {
+            let idx = p.point_index[k].max(0) as usize;
+            sum += if p.skin_to_control_point[k] {
+                self.spec.tags.get(idx).map_or(Vec3::ZERO, |t| v(t.initial_position))
+            } else {
+                self.spec.driven.get(idx).map_or(Vec3::ZERO, |d| v(d.initial_position))
+            };
+        }
+        sum / 4.0 + v(self.spec.mesh_offset)
+    }
+
+    // ---------------------------------------------------------------- wheels
+
+    /// Wheel hub shift and crash distortion for drawing an attached wheel.
+    pub fn wheel_visual(&self, i: usize, crashing: bool) -> WheelVisual {
+        let Some(ti) = self.wheel_tag(i) else { return WheelVisual::default() };
+        let w = &self.sim.wheels[i];
+        let off = v(self.tag_position(ti)) - v(self.spec.tags[ti].initial_position);
+        let mut out = WheelVisual { shift: Vec3::new(off.x, 0.0, off.z), ..Default::default() };
+        if crashing {
+            out.buckle = (2.0 * off.z.abs()).powi(2).min(MAX_BUCKLE_ANGLE);
+            out.twist = w.twist * TWIST_DIRECTIONS[i];
+        }
+        out
+    }
+
+    fn wheel_tag(&self, i: usize) -> Option<usize> {
+        let t = self.spec.wheels[i].tag_point_index;
+        (t >= 0 && (t as usize) < self.spec.tags.len()).then_some(t as usize)
+    }
+
+    pub fn wheel_detached(&self, i: usize) -> bool {
+        self.sim.wheels[i].detached
+    }
+
+    /// World matrix of a detached wheel (replaces the car-attached matrix).
+    pub fn wheel_world_matrix(&self, i: usize) -> Option<Mat4> {
+        let f = self.sim.wheels[i].free.as_ref()?;
+        let rel = f.rot * f.rot0.transpose();
+        Some(Mat4::from_translation(f.pos) * Mat4::from_mat3(rel) * Mat4::from_translation(-f.pos0) * f.base)
+    }
+
+    /// Twist and detach wheels whose tag point was torn away. `wheel_world` holds each wheel's
+    /// current world matrix (with its scale), `spin` the wheel spin speeds (rad/s, about the axle).
+    pub fn step_wheels(&mut self, car: &CarFrame, crashing: bool, showtime: bool, wheel_world: [Mat4; 4], spin: [f32; 4]) -> Vec<usize> {
+        let mut detached = Vec::new();
+        if !crashing {
+            return detached;
+        }
+        let speed = car.lin.length();
+        for i in 0..4 {
+            if self.sim.wheels[i].detached {
+                continue;
+            }
+            let Some(ti) = self.wheel_tag(i) else { continue };
+            let off = v(self.tag_position(ti)) - v(self.spec.tags[ti].initial_position);
+            let excess = off.length_squared() - self.spec.tags[ti].detach_threshold_sq;
+            if !self.sim.wheels[i].twisted {
+                if excess > 0.0 {
+                    let limit = (self.sim.rand() as f32 / u32::MAX as f32) * MAX_TWIST_ANGLE;
+                    let w = &mut self.sim.wheels[i];
+                    w.twisted = true;
+                    w.twist_limit = limit;
+                }
+                continue;
+            }
+            let limit = self.sim.wheels[i].twist_limit;
+            let amount = excess * 8.0;
+            self.sim.wheels[i].twist = amount.max(0.0).min(limit);
+            let mut detach = amount > limit && speed > MIN_SPEED_FOR_WHEEL_DETACH;
+            if !detach && showtime && excess > 0.0 {
+                detach = true;
+            }
+            if !detach {
+                continue;
+            }
+            let ws = &self.spec.wheels[i];
+            let (half_h, radius) = (ws.scale[0] * 0.5, ws.scale[1] * 0.5);
+            let base = wheel_world[i];
+            let pos = base.w_axis.truncate();
+            let axle = car.rot.x_axis * spin[i];
+            let mut pts = Vec::new();
+            for k in 0..8 {
+                let a = k as f32 * std::f32::consts::TAU / 8.0;
+                for side in [-1.0, 1.0] {
+                    pts.push(car.rot * Vec3::new(side * half_h, radius * a.cos(), radius * a.sin()));
+                }
+            }
+            let m = WHEEL_MASS;
+            let (ri, ro) = (0.98 * radius, radius);
+            let axial = 0.5 * m * (ri * ri + ro * ro);
+            let transverse = m / 12.0 * (2.0 * half_h).powi(2) + 0.25 * m * (ri * ri + ro * ro);
+            let lin = car.lin + car.ang.cross(pos - car.pos);
+            self.sim.wheels[i].detached = true;
+            self.sim.wheels[i].free = Some(FreeBody {
+                pos0: pos,
+                rot0: car.rot,
+                base,
+                pos,
+                rot: car.rot,
+                lin,
+                ang: car.ang + axle,
+                corners: pts,
+                inv_inertia: Vec3::new(1.0 / axial, 1.0 / transverse, 1.0 / transverse),
+                resting: 0.0,
+                mass: m,
+                drag: 0.001,
+                max_lin: 60.0,
+                max_ang: 10.0,
+                restitution: 0.4,
+                contact_radius: 0.03,
+                age: 0.0,
+            });
+            detached.push(i);
+        }
+        detached
+    }
+}
+
+fn step_free_body(f: &mut FreeBody, dt: f32, world: &dyn Fn(Vec3, f32) -> Vec<(Vec3, Vec3, f32)>, car: Option<&CarObstacle>) {
+    f.age += dt;
+    f.lin.y -= GRAVITY * dt;
+    f.lin *= 1.0 - f.drag;
+    f.ang *= 1.0 - f.drag;
+    if f.lin.length() > f.max_lin {
+        f.lin = f.lin.normalize() * f.max_lin;
+    }
+    if f.ang.length() > f.max_ang {
+        f.ang = f.ang.normalize() * f.max_ang;
+    }
+    let inv_world = |w: Vec3, rot: Mat3, inv: Vec3| rot * ((rot.transpose() * w) * inv);
+    for _ in 0..2 {
+        for c in f.corners.clone() {
+            let r = f.rot * f.rot0.transpose() * c;
+            let wp = f.pos + r;
+            let mut contacts: Vec<(Vec3, f32, Vec3)> = world(wp, f.contact_radius).into_iter().map(|(_, n, d)| (n, d, Vec3::ZERO)).collect();
+            if let (Some(o), true) = (car, f.age > CAR_CONTACT_GRACE) {
+                // inside the car's box: push out along the shallowest axis
+                let local = o.frame.rot.transpose() * (wp - o.frame.pos);
+                let pen = o.half - local.abs();
+                if pen.min_element() > 0.0 {
+                    let axis = if pen.x <= pen.y && pen.x <= pen.z { 0 } else if pen.y <= pen.z { 1 } else { 2 };
+                    let mut dir = Vec3::ZERO;
+                    dir[axis] = if local[axis] >= 0.0 { 1.0 } else { -1.0 };
+                    let surface = o.frame.lin + o.frame.ang.cross(wp - o.frame.pos);
+                    contacts.push((o.frame.rot * dir, pen[axis], surface));
+                }
+            }
+            for (n, depth, surface) in contacts {
+                let vel = f.lin + f.ang.cross(r) - surface;
+                let vn = vel.dot(n);
+                if vn < 0.0 {
+                    let rot_term = n.dot(inv_world(r.cross(n), f.rot, f.inv_inertia).cross(r));
+                    let denom = 1.0 / f.mass + rot_term;
+                    let j = -(1.0 + f.restitution) * vn / denom;
+                    f.lin += n * (j / f.mass);
+                    f.ang += inv_world(r.cross(n * j), f.rot, f.inv_inertia);
+                    let vel = f.lin + f.ang.cross(r) - surface;
+                    let tangent = vel - n * vel.dot(n);
+                    let tl = tangent.length();
+                    if tl > 1e-4 {
+                        let t = tangent / tl;
+                        let jt = (tl / (1.0 / f.mass + t.dot(inv_world(r.cross(t), f.rot, f.inv_inertia).cross(r)))).min(0.4 * j);
+                        f.lin -= t * (jt / f.mass);
+                        f.ang -= inv_world(r.cross(t * jt), f.rot, f.inv_inertia);
+                    }
+                }
+                f.pos += n * (depth * 0.5).min(0.05);
+            }
+        }
+    }
+    f.pos += f.lin * dt;
+    let w = f.ang * dt;
+    let angle = w.length();
+    if angle > 1e-7 {
+        f.rot = Mat3::from_axis_angle(w / angle, angle) * f.rot;
+        let z = f.rot.z_axis.normalize();
+        let y = (f.rot.y_axis - z * f.rot.y_axis.dot(z)).normalize();
+        f.rot = Mat3::from_cols(y.cross(z), y, z);
+    }
+    f.resting = if f.lin.length() < 0.2 && f.ang.length() < 0.3 { f.resting + dt } else { 0.0 };
+    if f.resting > 1.0 {
+        f.lin = Vec3::ZERO;
+        f.ang = Vec3::ZERO;
     }
 }
 
@@ -613,6 +920,94 @@ mod tests {
         vec![]
     }
 
+    fn pane() -> crate::GlassPane {
+        crate::GlassPane {
+            normal: [0.0, 1.0, 0.0],
+            corner_offsets: [[0.0; 3]; 4],
+            point_index: [0, 1, 0, 1],
+            skin_to_control_point: [true; 4],
+            parent_part: 4,
+            crack_sensor: 0,
+            smash_sensor: 0,
+            part_type: 16,
+        }
+    }
+
+    #[test]
+    fn glass_is_intact_then_cracks_then_smashes_once() {
+        let mut sp = spec();
+        sp.glass = vec![pane()];
+        let mut st = DeformState::new(Arc::new(sp));
+        assert!(st.update_glass().is_empty());
+        assert_eq!(st.glass_state(0), GlassState::Intact);
+        // a few millimetres of movement cracks the pane
+        st.centres[0][2] -= 0.004;
+        st.update();
+        assert_eq!(st.update_glass(), vec![(0, GlassState::Cracked)]);
+        assert!(st.update_glass().is_empty(), "no repeated events");
+        // a few centimetres smashes it
+        st.centres[0][2] -= 0.2;
+        st.centres[1][2] -= 0.2;
+        st.update();
+        assert_eq!(st.update_glass(), vec![(0, GlassState::Smashed)]);
+        assert_eq!(st.glass_state(0), GlassState::Smashed);
+    }
+
+    #[test]
+    fn a_wrecked_wheel_twists_and_leaves_the_car_only_when_fast_enough() {
+        let mut sp = spec();
+        sp.wheels[0] = crate::WheelSpec { position: [-0.5, 0.3, 1.5], scale: [0.3, 0.7, 0.7], tag_point_index: 0 };
+        let run = |speed: f32| {
+            let mut st = DeformState::new(Arc::new(sp.clone()));
+            st.configure_parts(vec![None], Vec3::ZERO);
+            let mut car = car();
+            car.lin = Vec3::new(0.0, 0.0, speed);
+            let mats = [Mat4::from_translation(Vec3::new(-0.5, 0.3, 1.5)); 4];
+            let mut gone = vec![];
+            for i in 0..80 {
+                st.centres[0][2] -= 0.01 * (i as f32).min(30.0);
+                st.update();
+                gone.extend(st.step_wheels(&car, true, false, mats, [20.0; 4]));
+            }
+            (st.wheel_detached(0), gone)
+        };
+        assert!(!run(3.0).0, "a slow wreck keeps its wheel");
+        let (off, gone) = run(25.0);
+        assert!(off && gone == vec![0]);
+    }
+
+    #[test]
+    fn a_tumbling_part_bounces_off_the_car_body() {
+        let mut st = state();
+        let car = car();
+        // a part falling onto the roof of the car
+        st.make_free(0, &car, Vec3::new(0.0, -3.0, 0.0), Vec3::ZERO, Mat4::from_translation(Vec3::new(0.0, 2.5, 0.0)));
+        st.sim.runtime[0].state = PartState::Detached;
+        st.sim.runtime[0].free.as_mut().unwrap().age = 1.0;
+        let no_ground = |_: Vec3, _: f32| -> Vec<(Vec3, Vec3, f32)> { vec![] };
+        let mut lowest = f32::MAX;
+        for _ in 0..90 {
+            st.step_free_parts(1.0 / 60.0, Some(&car), &no_ground);
+            lowest = lowest.min(st.sim.runtime[0].free.as_ref().unwrap().pos.y);
+        }
+        // the car box tops out at 0.7 + 0.6 (half height of 0.6 above the COM)
+        assert!(lowest > 0.9, "part sank into the car: {lowest}");
+    }
+
+    #[test]
+    fn the_last_exhaust_is_never_shed() {
+        let mut sp = spec();
+        sp.parts[0].part_type = 84;
+        let mut st = DeformState::new(Arc::new(sp));
+        st.configure_parts(vec![Some(PartGeometry { placement: Mat4::from_translation(Vec3::new(0.0, 0.5, 1.5)), bounds: None })], Vec3::ZERO);
+        assert_eq!(st.sim.exhausts, 1);
+        // a part with no joint would come off free; the final exhaust refuses
+        let mut events = vec![];
+        st.detach_part(0, None, &car(), &mut events);
+        assert!(events.is_empty());
+        assert_eq!(st.part_state(0), PartState::Attached);
+    }
+
     #[test]
     fn untouched_panel_stays_attached() {
         let mut st = state();
@@ -653,7 +1048,7 @@ mod tests {
             if p.y < r { vec![(Vec3::new(p.x, 0.0, p.z), Vec3::Y, r - p.y)] } else { vec![] }
         };
         for _ in 0..300 {
-            st.step_free_parts(1.0 / 60.0, &ground);
+            st.step_free_parts(1.0 / 60.0, None, &ground);
         }
         let f = st.sim.runtime[0].free.as_ref().unwrap();
         assert!(f.pos.y > -0.1 && f.pos.y < 0.8, "part should rest on the ground, y = {}", f.pos.y);

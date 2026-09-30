@@ -6,6 +6,8 @@
 //! to look), [ / ] LOD (vehicle) or LOD bias (world), Esc quit.
 //! `--screenshot out.png` renders one frame offscreen and exits.
 
+mod audio;
+
 use anyhow::{bail, Context, Result};
 use assets::Install;
 use bp_world::{ModelLoader, PreparedModel, WorldIndex};
@@ -390,6 +392,78 @@ fn load_camera(inst: &Install, vehicle: &str) -> Option<[f32; 17]> {
     bp_vehicle::parse_camera_external(&inst.load(vault, Some(file)).ok()?.main)
 }
 
+/// Something to show or hear because of a crash.
+enum Fx {
+    /// Sparks thrown from `pos` along `dir` (a hit or a scrape), `amount` 0..1.
+    Spark { pos: Vec3, dir: Vec3, amount: f32 },
+    Sound(audio::Sound, f32),
+}
+
+struct Spark {
+    pos: Vec3,
+    vel: Vec3,
+    life: f32,
+}
+
+/// Short-lived glowing streaks. Positions are integrated on the CPU and drawn as tiny spikes.
+#[derive(Default)]
+struct Sparks {
+    list: Vec<Spark>,
+    mesh: Option<usize>,
+    seed: u32,
+}
+
+impl Sparks {
+    fn rand(&mut self) -> f32 {
+        self.seed = self.seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (self.seed >> 8) as f32 / (1u32 << 24) as f32
+    }
+
+    fn emit(&mut self, pos: Vec3, dir: Vec3, amount: f32) {
+        let n = (amount.clamp(0.0, 1.0) * 14.0).ceil() as usize;
+        for _ in 0..n {
+            if self.list.len() > 600 {
+                return;
+            }
+            let jitter = Vec3::new(self.rand() - 0.5, self.rand() * 0.6, self.rand() - 0.5) * 2.0;
+            let speed = 3.0 + self.rand() * 9.0;
+            let life = 0.25 + self.rand() * 0.55;
+            self.list.push(Spark { pos, vel: (dir + jitter * 0.6).normalize_or_zero() * speed, life });
+        }
+    }
+
+    fn update(&mut self, dt: f32) {
+        for s in &mut self.list {
+            s.vel.y -= 9.81 * dt;
+            s.vel *= 1.0 - 0.6 * dt;
+            s.pos += s.vel * dt;
+            s.life -= dt;
+        }
+        self.list.retain(|s| s.life > 0.0);
+    }
+
+    fn instances(&self) -> Vec<InstanceMatrix> {
+        self.list
+            .iter()
+            .map(|s| {
+                let dir = s.vel.normalize_or_zero();
+                let q = if dir == Vec3::ZERO { glam::Quat::IDENTITY } else { glam::Quat::from_rotation_arc(Vec3::Z, dir) };
+                let len = 0.04 + s.vel.length() * 0.012;
+                (Mat4::from_translation(s.pos) * Mat4::from_quat(q) * Mat4::from_scale(Vec3::new(0.02, 0.02, len))).to_cols_array()
+            })
+            .collect()
+    }
+}
+
+/// A thin spike pointing along +z, bright orange.
+fn spark_mesh() -> MeshData {
+    let c = [255, 190, 70, 255];
+    let v = |p: [f32; 3]| Vertex { pos: p, nrm: [0.0, 1.0, 0.0], uv: [0.0, 0.0], color: c };
+    let vertices = vec![v([0.0, 0.0, 1.0]), v([-1.0, -1.0, 0.0]), v([1.0, -1.0, 0.0]), v([1.0, 1.0, 0.0]), v([-1.0, 1.0, 0.0])];
+    let indices = vec![0, 1, 2, 0, 2, 3, 0, 3, 4, 0, 4, 1, 1, 3, 2, 1, 4, 3];
+    MeshData { vertices, indices, slots: [Some(WHITE_TEXTURE), None, None, None], cutout: false, blend: false, detail: false }
+}
+
 /// The vehicle's deformation spec (sensors, tag points, driven points, parts).
 fn load_deform_spec(inst: &Install, vehicle: &str) -> Option<std::sync::Arc<bp_deform::DeformationSpec>> {
     let id = vehicle.strip_prefix("VEH_").and_then(|v| v.strip_suffix("_GR.BIN"))?;
@@ -401,9 +475,12 @@ fn load_deform_spec(inst: &Install, vehicle: &str) -> Option<std::sync::Arc<bp_d
 /// A vehicle simulated on the collision world.
 struct DropCar {
     deform: Option<bp_deform::solve::DeformState>,
+    fx: Vec<Fx>,
     /// Graphics part index -> deformation IK part index.
     ik_of_mesh: Vec<Option<usize>>,
     parts_configured: bool,
+    /// (body part, mesh within it) -> glass pane it draws.
+    glass_of: HashMap<(usize, usize), usize>,
     /// Skin offsets frozen when a part came off (it keeps its dents).
     frozen: HashMap<usize, Vec<Vec3>>,
     /// Seconds the car stays in the crashing state after a hard hit (full-strength deformation).
@@ -469,6 +546,8 @@ impl DropCar {
     /// Feed this step's sensor-sphere contacts with the world to the deformation model. Uses the
     /// velocity before the step, at the pose the step is about to reach.
     fn deform_contacts(&mut self, dt: f32) {
+        let wheel_mats = [0, 1, 2, 3].map(|i| self.wheel_matrix(i));
+        let spin = [0, 1, 2, 3].map(|i| self.sim.wheel_omega(i));
         let Some(def) = &mut self.deform else { return };
         let Some((mass, inv_i)) = self.sim.mass_and_inverse_inertia() else { return };
         let rot = glam::Mat3::from_quat(self.sim.rot());
@@ -489,9 +568,21 @@ impl DropCar {
                 }
                 let point = Vec3::from(c.point);
                 let r = point - pos;
-                let vn = (lin + ang.cross(r)).dot(n);
+                let vel_at = lin + ang.cross(r);
+                let vn = vel_at.dot(n);
+                let slide = vel_at - n * vn;
+                if slide.length() > 6.0 {
+                    // scraping along a wall
+                    self.fx.push(Fx::Spark { pos: point, dir: (-slide).normalize_or_zero() + n * 0.4, amount: (slide.length() / 40.0).min(0.6) });
+                    self.fx.push(Fx::Sound(audio::Sound::Crunch, (slide.length() / 50.0).min(0.5)));
+                }
                 if vn >= -0.05 {
                     continue;
+                }
+                if -vn > 3.0 {
+                    let k = (-vn / 25.0).min(1.0);
+                    self.fx.push(Fx::Sound(audio::Sound::Impact, 0.3 + 0.7 * k));
+                    self.fx.push(Fx::Spark { pos: point, dir: n + slide.normalize_or_zero() * 0.3, amount: k });
                 }
                 let d = 1.0 / mass + n.dot((inv_i * r.cross(n)).cross(r));
                 let j = -vn / d;
@@ -520,15 +611,32 @@ impl DropCar {
         if self.parts_configured {
             for e in def.step_parts(&frame, self.crash_timer > 0.0, dt, &world) {
                 tracing::info!("part {} (type {}) {} at {:.1?}", e.part, e.part_type, if e.hinged { "hinged loose" } else { "torn off" }, e.position);
+                self.fx.push(Fx::Sound(audio::Sound::Clang, if e.hinged { 0.5 } else { 0.8 }));
+                self.fx.push(Fx::Spark { pos: e.position, dir: Vec3::Y, amount: 0.7 });
                 self.deform_dirty = true;
             }
-            def.step_free_parts(dt, &world);
+            for i in def.step_wheels(&frame, self.crash_timer > 0.0, false, wheel_mats, spin) {
+                tracing::info!("wheel {i} torn off");
+                self.sim.detach_wheel(i);
+                self.fx.push(Fx::Sound(audio::Sound::WheelRip, 0.9));
+                self.fx.push(Fx::Spark { pos: wheel_mats[i].w_axis.truncate(), dir: Vec3::Y, amount: 1.0 });
+                self.deform_dirty = true;
+            }
+            for (pane, st) in def.update_glass() {
+                tracing::info!("glass pane {pane} is now {st:?}");
+                self.fx.push(Fx::Sound(if st == bp_deform::parts::GlassState::Smashed { audio::Sound::GlassSmash } else { audio::Sound::GlassCrack }, 0.6));
+                self.deform_dirty = true;
+            }
+            def.step_free_parts(dt, Some(&frame), &world);
         }
     }
 
     /// Debug aid: hit the car with a synthetic impact and let the part model settle.
     fn debug_dent(&mut self, speed: f32, side: &str) {
-        let frame = self.car_frame();
+        let mut frame = self.car_frame();
+        let wheel_mats = [0, 1, 2, 3].map(|i| self.wheel_matrix(i));
+        let spin = [0, 1, 2, 3].map(|i| self.sim.wheel_omega(i));
+        let mut gone: Vec<usize> = Vec::new();
         let ground = &self.ground;
         let world = |p: Vec3, r: f32| -> Vec<(Vec3, Vec3, f32)> {
             ground.sphere_contacts(p.to_array(), r, 2).into_iter().map(|c| (Vec3::from(c.point), Vec3::from(c.normal), c.depth)).collect()
@@ -544,6 +652,7 @@ impl DropCar {
         let hit: Vec<usize> = (0..d.spec.sensors.len()).filter(|&i| pick(&d.spec.sensors[i].offset) > best - 0.5).collect();
         let mass = 1360.0f32;
         for _ in 0..(speed as u32 + 4) {
+            frame.lin = frame.rot.z_axis * speed;
             for &i in &hit {
                 let imp = bp_deform::solve::Impulse { local: (axis * mass * speed * 0.6 / hit.len() as f32).to_array(), inv_inertia: 1.5 / mass, speed, dt: 1.0 / 60.0, set: bp_deform::solve::AbsorptionSet::Normal, crashing: true };
                 d.apply_impulse(i, &imp);
@@ -552,10 +661,20 @@ impl DropCar {
             for e in d.step_parts(&frame, true, 1.0 / 60.0, &world) {
                 tracing::info!("part {} (type {}) {}", e.part, e.part_type, if e.hinged { "hinged loose" } else { "torn off" });
             }
+            gone.extend(d.step_wheels(&frame, true, false, wheel_mats, spin));
+            for (pane, st) in d.update_glass() {
+                tracing::info!("glass pane {pane} is now {st:?}");
+            }
         }
+        frame.lin = Vec3::ZERO;
         for _ in 0..120 {
             d.step_parts(&frame, false, 1.0 / 60.0, &world);
-            d.step_free_parts(1.0 / 60.0, &world);
+            d.update_glass();
+            d.step_free_parts(1.0 / 60.0, Some(&frame), &world);
+        }
+        for i in gone {
+            tracing::info!("wheel {i} torn off");
+            self.sim.detach_wheel(i);
         }
         self.deform_dirty = true;
     }
@@ -604,16 +723,35 @@ impl DropCar {
                 Placed { model: p.model, file: p.file, matrix: loose.unwrap_or(world * p.matrix) }
             })
             .collect();
-        for (i, w) in self.placements.iter().enumerate() {
-            let hub = sim.hub_now(i) + Vec3::Y * self.com_h;
-            let flip = if w.position[0] < 0.0 { Mat4::from_rotation_y(std::f32::consts::PI) } else { Mat4::IDENTITY };
-            out.push(Placed {
-                model: self.wheel_model,
-                file: self.wheel_file,
-                matrix: world * Mat4::from_translation(hub) * flip * Mat4::from_scale(Vec3::from(w.scale)),
-            });
+        for i in 0..4 {
+            out.push(Placed { model: self.wheel_model, file: self.wheel_file, matrix: self.wheel_matrix(i) });
         }
         out
+    }
+
+    /// Where wheel `i` is drawn: on its hub (spinning, steered, pushed around by a wreck) or,
+    /// once torn off, wherever it has rolled to.
+    fn wheel_matrix(&self, i: usize) -> Mat4 {
+        if let Some(m) = self.deform.as_ref().and_then(|d| d.wheel_world_matrix(i)) {
+            return m;
+        }
+        let sim = &self.sim;
+        let world = Mat4::from_rotation_translation(sim.rot(), sim.pos()) * Mat4::from_translation(Vec3::new(0.0, -self.com_h, 0.0));
+        let w = &self.placements[i];
+        let vis = self.deform.as_ref().map(|d| d.wheel_visual(i, self.crash_timer > 0.0)).unwrap_or_default();
+        let hub = sim.hub_now(i) + Vec3::Y * self.com_h + vis.shift;
+        let flipped = w.position[0] < 0.0;
+        let flip = if flipped { Mat4::from_rotation_y(std::f32::consts::PI) } else { Mat4::IDENTITY };
+        let spin = sim.wheel_rotation(i) * if flipped { -1.0 } else { 1.0 };
+        let steer = if i < 2 && vis.twist == 0.0 && vis.buckle == 0.0 { sim.steer_angle() } else { 0.0 };
+        world
+            * Mat4::from_translation(hub)
+            * Mat4::from_rotation_y(steer)
+            * flip
+            * Mat4::from_rotation_y(vis.twist)
+            * Mat4::from_rotation_x(spin)
+            * Mat4::from_rotation_z(vis.buckle)
+            * Mat4::from_scale(Vec3::from(w.scale))
     }
 }
 
@@ -810,6 +948,11 @@ impl Streamer {
                         eprintln!("mesh file {file} model {model:#x}: verts {} cutout {} blend {} shader {:?} slots {:?}", m.mesh.positions.len(), m.cutout, m.blend, m.shader, m.slots);
                     }
                     let mut data = Self::to_mesh_data(m, self.vehicle_files.contains(&file).then_some(self.paint));
+                    if let Some(h) = std::env::var("BP_HIDE_SHADER").ok().and_then(|v| v.parse::<u64>().ok()) {
+                        if self.vehicle_files.contains(&file) && m.shader == Some(h) {
+                            data.indices = vec![0, 0, 0];
+                        }
+                    }
                     if self.wheel_file == Some(file) {
                         data.cutout = false; // tyre and rim textures keep other data in alpha
                     }
@@ -962,6 +1105,8 @@ struct App {
     chase: bool,
     crash_cam: Option<CrashCam>,
     crash_cam_enabled: bool,
+    audio: Option<audio::Audio>,
+    sparks: Sparks,
     fly: Option<Fly>,
     keys: HashSet<KeyCode>,
     last_frame: Instant,
@@ -1019,6 +1164,38 @@ impl App {
             if all {
                 def.configure_parts(geometry, Vec3::new(0.0, car.com_h, 0.0));
                 car.parts_configured = true;
+                // match each glass pane with the window mesh nearest to it (same place, same facing)
+                for pi in 0..def.spec.glass.len() {
+                    let centre = def.glass_centre(pi);
+                    let pn = Vec3::from(def.spec.glass[pi].normal);
+                    let mut best: Option<(f32, (usize, usize))> = None;
+                    for (k, p) in car.body.iter().enumerate() {
+                        let Some(g) = self.streamer.get(r, scene, p.model, p.file, self.lod, None) else { continue };
+                        for (mi, src) in g.skins.iter().enumerate() {
+                            let Some(src) = src else { continue };
+                            if src.vertices.is_empty() || car.glass_of.contains_key(&(k, mi)) {
+                                continue;
+                            }
+                            let n = src.vertices.len() as f32;
+                            let c = src.vertices.iter().fold(Vec3::ZERO, |a, v| a + Vec3::from(v.pos)) / n;
+                            let nrm = src.vertices.iter().fold(Vec3::ZERO, |a, v| a + Vec3::from(v.nrm)).normalize_or_zero();
+                            let (lo, hi) = src.vertices.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(l, h), v| (l.min(Vec3::from(v.pos)), h.max(Vec3::from(v.pos))));
+                            if (hi - lo).length() > 2.0 {
+                                continue;
+                            }
+                            let cm = p.matrix.transform_point3(c);
+                            let nm = (glam::Mat3::from_mat4(p.matrix) * nrm).normalize_or_zero();
+                            let score = (cm - centre).length() + 0.5 * (1.0 - nm.dot(pn).abs());
+                            if best.is_none_or(|(b, _)| score < b) {
+                                best = Some((score, (k, mi)));
+                            }
+                        }
+                    }
+                    if let Some((score, key)) = best.filter(|(s, _)| *s < 0.5) {
+                        tracing::info!("glass pane {pi} -> body part {} mesh {} (score {score:.2})", key.0, key.1);
+                        car.glass_of.insert(key, pi);
+                    }
+                }
             }
         }
         let displaced = def.max_displacement() > 1e-4;
@@ -1035,9 +1212,10 @@ impl App {
                 _ => &live,
             };
             let inv = glam::Mat3::from_mat4(p.matrix).inverse();
-            for (mesh, src) in g.meshes.iter().zip(&g.skins) {
+            for (mi, (mesh, src)) in g.meshes.iter().zip(&g.skins).enumerate() {
                 let Some(src) = src else { continue };
-                if src.skin.is_empty() {
+                let glass = car.glass_of.get(&(k, mi)).map(|&pi| def.glass_state(pi));
+                if src.skin.is_empty() && glass.is_none() {
                     continue;
                 }
                 let mut verts = src.vertices.clone();
@@ -1051,6 +1229,15 @@ impl App {
                     }
                     let d = inv * off;
                     v.pos = [v.pos[0] + d.x, v.pos[1] + d.y, v.pos[2] + d.z];
+                }
+                match glass {
+                    Some(bp_deform::parts::GlassState::Smashed) => {
+                        // the pane is gone: collapse it to a point
+                        let c = verts.iter().fold(Vec3::ZERO, |a, v| a + Vec3::from(v.pos)) / verts.len().max(1) as f32;
+                        verts.iter_mut().for_each(|v| v.pos = c.to_array());
+                    }
+                    Some(bp_deform::parts::GlassState::Cracked) => verts.iter_mut().for_each(|v| v.color = [165, 170, 180, 255]),
+                    _ => {}
                 }
                 scene.update_mesh_vertices(r, *mesh, &verts);
             }
@@ -1202,6 +1389,19 @@ impl App {
             self.streamer.evict(scene);
         }
         self.streamer.frame += 1;
+        if !self.sparks.list.is_empty() {
+            if let (Some(r), Some(scene)) = (&self.renderer, &mut self.scene) {
+                if self.sparks.mesh.is_none() {
+                    if !scene.has_texture(WHITE_TEXTURE) {
+                        scene.add_texture(r, WHITE_TEXTURE, &TextureData { width: 1, height: 1, rgba: vec![255; 4] });
+                    }
+                    self.sparks.mesh = Some(scene.add_mesh(r, &spark_mesh()));
+                }
+                if let Some(m) = self.sparks.mesh {
+                    per_mesh.entry(m).or_default().extend(self.sparks.instances());
+                }
+            }
+        }
         per_mesh.into_iter().collect()
     }
 
@@ -1456,6 +1656,20 @@ impl ApplicationHandler for App {
                     let scale = self.crash_cam.as_ref().map_or(1.0, |c| crash_time_scale(c.t));
                     let n = car.clock.advance(Duration::from_secs_f32(dt * scale));
                     car.step(n);
+                    for fx in car.fx.drain(..) {
+                        match fx {
+                            Fx::Spark { pos, dir, amount } => self.sparks.emit(pos, dir, amount),
+                            Fx::Sound(s, v) => {
+                                if let Some(a) = &mut self.audio {
+                                    a.play(s, v);
+                                }
+                            }
+                        }
+                    }
+                    self.sparks.update(dt);
+                    if let Some(a) = &mut self.audio {
+                        a.tick(dt);
+                    }
                     if self.crash_cam_enabled && self.crash_cam.is_none() {
                         if car.sim.crash_counts().1 {
                             if let Some(imp) = car.sim.last_impact() {
@@ -1846,8 +2060,10 @@ fn main() -> Result<()> {
             }
         }
         drop = Some(DropCar {
+            fx: Vec::new(),
             ik_of_mesh,
             parts_configured: false,
+            glass_of: HashMap::new(),
             frozen: HashMap::new(),
             deform: deform_state,
             crash_timer: 0.0,
@@ -1882,6 +2098,8 @@ fn main() -> Result<()> {
     }
     let cli_no_crash_cam = cli.no_crash_cam;
     let cli_no_chase = cli.no_chase;
+    let want_audio = cli.screenshot.is_none() && cli.dump_vehicle.is_none();
+    let has_drop = drop.is_some();
     let wheel_file = drop.as_ref().map(|d| d.wheel_file);
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
@@ -1916,6 +2134,8 @@ fn main() -> Result<()> {
         chase: !cli_no_chase,
         crash_cam: None,
         crash_cam_enabled: !cli_no_crash_cam,
+        audio: (want_audio && has_drop).then(audio::Audio::new),
+        sparks: Sparks { seed: 0xC0FFEE, ..Default::default() },
         fly,
         keys: HashSet::new(),
         last_frame: Instant::now(),

@@ -194,6 +194,21 @@ impl AnyCar {
         }
     }
 
+    /// Spin speed of a wheel (rad/s, positive rolls forward); 0 for the legacy model.
+    pub fn wheel_omega(&self, i: usize) -> f32 {
+        match self {
+            AnyCar::Legacy(_) => 0.0,
+            AnyCar::Faithful(c) => c.wheels[i].omega,
+        }
+    }
+
+    /// The wheel has left the car: it no longer carries load or drives.
+    pub fn detach_wheel(&mut self, i: usize) {
+        if let AnyCar::Faithful(c) = self {
+            c.susp.wheels[i].detached = true;
+        }
+    }
+
     /// True when no wheel touches the road.
     pub fn airborne(&self) -> bool {
         match self {
