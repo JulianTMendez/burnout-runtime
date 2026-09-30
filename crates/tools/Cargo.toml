@@ -11,15 +11,6 @@ path = "src/bin/bp_info.rs"
 name = "bp-bundle"
 path = "src/bin/bp_bundle.rs"
 
-[dependencies]
-platform.workspace = true
-bundle.workspace = true
-bp_texture.workspace = true
-bp_model.workspace = true
-png.workspace = true
-clap.workspace = true
-anyhow.workspace = true
-
 [[bin]]
 name = "bp-tex"
 path = "src/bin/bp_tex.rs"
@@ -27,3 +18,17 @@ path = "src/bin/bp_tex.rs"
 [[bin]]
 name = "bp-model"
 path = "src/bin/bp_model.rs"
+
+[[bin]]
+name = "bp-col"
+path = "src/bin/bp_col.rs"
+
+[dependencies]
+platform.workspace = true
+bundle.workspace = true
+bp_texture.workspace = true
+bp_model.workspace = true
+collision_bp.workspace = true
+png.workspace = true
+clap.workspace = true
+anyhow.workspace = true

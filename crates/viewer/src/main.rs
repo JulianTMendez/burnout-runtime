@@ -9,6 +9,7 @@
 use anyhow::{bail, Context, Result};
 use assets::Install;
 use bp_world::{ModelLoader, PreparedModel, WorldIndex};
+use collision_bp::CollisionWorld;
 use clap::Parser;
 use glam::{Mat4, Vec3, Vec4};
 use platform::install;
@@ -64,6 +65,30 @@ struct Cli {
     /// Test mode: fly forward at 150 m/s for this many seconds, log frame-time statistics, exit
     #[arg(long)]
     autofly: Option<f32>,
+    /// Show the collision overlay from the start (colour modes with K)
+    #[arg(long)]
+    collision: bool,
+    /// Collision colouring: 0 walkability, 1-4 props bytes 0-3, 5 tail byte 0
+    #[arg(long, default_value_t = 0)]
+    col_mode: usize,
+    /// With --collision: draw only the collision, not the models
+    #[arg(long)]
+    collision_only: bool,
+    /// Drop the vehicle onto the road at --at and simulate it (needs --world)
+    #[arg(long)]
+    drop_car: bool,
+    /// Height above the ground the car starts, metres
+    #[arg(long, default_value_t = 8.0)]
+    drop_height: f32,
+    /// Car heading in degrees about Y
+    #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+    car_heading: f32,
+    /// With --screenshot or --dump-vehicle: fixed 60 Hz simulation steps to run first
+    #[arg(long, default_value_t = 0)]
+    sim_steps: u32,
+    /// Write a per-step CSV trace of the simulated vehicle here (runs --sim-steps, default 600)
+    #[arg(long)]
+    dump_vehicle: Option<PathBuf>,
     /// Keep the pure-white proxy meshes (hidden by default)
     #[arg(long)]
     show_white: bool,
@@ -114,9 +139,8 @@ fn vehicle_parts(inst: &Install, vehicle: &str, wheels: bool) -> Result<Vec<Plac
     Ok(parts)
 }
 
-/// The vehicle's wheel model at its four hub positions.
-/// Wheel choice comes from the vehicle list; placement from the attribute block.
-fn wheel_parts(inst: &Install, vehicle: &str) -> Result<Vec<Placed>> {
+/// Wheel model, its bundle, and the four placements (vehicle list + attribute block).
+fn wheel_info(inst: &Install, vehicle: &str) -> Result<(u64, u32, [bp_vehicle::WheelPlacement; 4])> {
     let id = vehicle.strip_prefix("VEH_").and_then(|v| v.strip_suffix("_GR.BIN")).context("unexpected vehicle file name")?;
     let list_file = inst.file_index("VEHICLES/VEHICLELIST.BUNDLE").context("VEHICLELIST.BUNDLE missing")?;
     let list_id = *inst.ids_of_type(list_file, 0x10005)?.first().context("no vehicle list")?;
@@ -129,6 +153,12 @@ fn wheel_parts(inst: &Install, vehicle: &str) -> Result<Vec<Placed>> {
     let at_id = *inst.ids_of_type(at_file, 0x1001c)?.first().context("no attribute block")?;
     let placements = bp_vehicle::wheel_placements(&inst.load(at_id, Some(at_file))?.main).context("wheel placements implausible")?;
     let model = *inst.ids_of_type(wfile, TYPE_MODEL)?.first().context("no model in wheel bundle")?;
+    Ok((model, wfile, placements))
+}
+
+/// The vehicle's wheel model at its four hub positions, resting on the ground plane.
+fn wheel_parts(inst: &Install, vehicle: &str) -> Result<Vec<Placed>> {
+    let (model, wfile, placements) = wheel_info(inst, vehicle)?;
     Ok(placements
         .iter()
         .map(|w| {
@@ -141,6 +171,57 @@ fn wheel_parts(inst: &Install, vehicle: &str) -> Result<Vec<Placed>> {
             Placed { model, file: wfile, matrix: Mat4::from_translation(hub) * flip * Mat4::from_scale(Vec3::from(w.scale)) }
         })
         .collect())
+}
+
+/// A vehicle simulated on the collision world.
+struct DropCar {
+    body: Vec<Placed>,
+    wheel_model: u64,
+    wheel_file: u32,
+    placements: [bp_vehicle::WheelPlacement; 4],
+    sim: vehicle_sim::Sim,
+    /// Centre of mass height above the model origin (ground contact plane) at rest.
+    com_h: f32,
+    ground: CollisionWorld,
+    trace: Vec<String>,
+    clock: platform::clock::FixedClock,
+}
+
+const SIM_HZ: u32 = 60;
+
+impl DropCar {
+    fn step(&mut self, n: u32) {
+        let DropCar { sim, ground, trace, .. } = self;
+        let g = |o: [f32; 3], d: [f32; 3], max: f32| ground.raycast(o, d, max).map(|h| (h.t, h.normal));
+        for _ in 0..n {
+            sim.step(1.0 / SIM_HZ as f32, &g);
+            if trace.len() < 200_000 {
+                let (p, q, v, w) = (sim.pos, sim.rot, sim.lin_vel, sim.ang_vel);
+                trace.push(format!(
+                    "{},{:.5},{:.5},{:.5},{:.6},{:.6},{:.6},{:.6},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{:.4},{:.4},{:.4},{:.4}",
+                    sim.steps, p.x, p.y, p.z, q.x, q.y, q.z, q.w, v.x, v.y, v.z, w.x, w.y, w.z,
+                    sim.state[0].compression, sim.state[1].compression, sim.state[2].compression, sim.state[3].compression
+                ));
+            }
+        }
+    }
+
+    /// Model-to-world matrices of everything the car is made of right now.
+    fn placed(&self) -> Vec<Placed> {
+        let sim = &self.sim;
+        let world = Mat4::from_rotation_translation(sim.rot, sim.pos) * Mat4::from_translation(Vec3::new(0.0, -self.com_h, 0.0));
+        let mut out: Vec<Placed> = self.body.iter().map(|p| Placed { model: p.model, file: p.file, matrix: world * p.matrix }).collect();
+        for (i, w) in self.placements.iter().enumerate() {
+            let hub = sim.hub_now(i) + Vec3::Y * self.com_h;
+            let flip = if w.position[0] < 0.0 { Mat4::from_rotation_y(std::f32::consts::PI) } else { Mat4::IDENTITY };
+            out.push(Placed {
+                model: self.wheel_model,
+                file: self.wheel_file,
+                matrix: world * Mat4::from_translation(hub) * flip * Mat4::from_scale(Vec3::from(w.scale)),
+            });
+        }
+        out
+    }
 }
 
 enum Content {
@@ -320,6 +401,8 @@ struct Orbit {
     dist: f32,
     center: Vec3,
     radius: f32,
+    near: f32,
+    far: f32,
 }
 
 impl Orbit {
@@ -329,7 +412,7 @@ impl Orbit {
 
     fn view_proj(&self, aspect: f32) -> Mat4 {
         let view = Mat4::look_at_rh(self.eye(), self.center, Vec3::Y);
-        Mat4::perspective_rh(45f32.to_radians(), aspect, self.radius * 0.05, self.radius * 20.0) * view
+        Mat4::perspective_rh(45f32.to_radians(), aspect, self.near, self.far) * view
     }
 }
 
@@ -368,6 +451,8 @@ struct App {
     content: Content,
     streamer: Streamer,
     inst: &'static Install,
+    overlay: Overlay,
+    drop: Option<DropCar>,
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
     scene: Option<Scene>,
@@ -399,6 +484,7 @@ impl App {
         let (Some(r), Some(scene)) = (&self.renderer, &mut self.scene) else { return vec![] };
         let mut per_mesh: HashMap<usize, Vec<InstanceMatrix>> = HashMap::new();
         match &self.content {
+            _ if self.overlay.enabled && self.overlay.only => {}
             Content::Vehicle(parts) => {
                 for p in parts {
                     if let Some(g) = self.streamer.get(r, scene, p.model, p.file, self.lod, deadline) {
@@ -450,6 +536,49 @@ impl App {
                             per_mesh.entry(m).or_default().push(ins.matrix);
                         }
                     }
+                }
+            }
+        }
+        if let Some(car) = &self.drop {
+            if let (Some(r), Some(scene)) = (&self.renderer, &mut self.scene) {
+                for p in car.placed() {
+                    if let Some(g) = self.streamer.get(r, scene, p.model, p.file, 0, deadline) {
+                        for &m in &g.meshes {
+                            per_mesh.entry(m).or_default().push(p.matrix.to_cols_array());
+                        }
+                    }
+                }
+            }
+        }
+        if self.overlay.enabled {
+            if self.overlay.world.is_none() {
+                match load_collision(self.inst) {
+                    Ok(w) => self.overlay.world = Some(w),
+                    Err(e) => {
+                        tracing::warn!("collision unavailable: {e:#}");
+                        self.overlay.enabled = false;
+                    }
+                }
+            }
+            if let (Some(r), Some(scene), Some(cw)) = (&self.renderer, &mut self.scene, &self.overlay.world) {
+                if !self.overlay.white_uploaded {
+                    scene.add_texture(r, WHITE_TEXTURE, &TextureData { width: 1, height: 1, rgba: vec![255; 4] });
+                    self.overlay.white_uploaded = true;
+                }
+                let radius = 350.0;
+                let mut uploaded = 0;
+                for (id, soup) in cw.soups_in([cam.x - radius, cam.z - radius], [cam.x + radius, cam.z + radius]) {
+                    let mesh = match self.overlay.meshes.get(&id) {
+                        Some(m) => *m,
+                        None if uploaded < 60 || deadline.is_none() => {
+                            uploaded += 1;
+                            let m = scene.add_mesh(r, &soup_mesh(soup, self.overlay.colour_mode));
+                            self.overlay.meshes.insert(id, m);
+                            m
+                        }
+                        None => continue,
+                    };
+                    per_mesh.entry(mesh).or_default().push(IDENTITY);
                 }
             }
         }
@@ -514,6 +643,12 @@ impl ApplicationHandler for App {
         };
         self.scene = Some(Scene::new(&r));
         self.renderer = Some(r);
+        if let Some(car) = &mut self.drop {
+            if self.cli.sim_steps > 0 {
+                car.step(self.cli.sim_steps);
+                self.orbit.center = car.sim.pos;
+            }
+        }
         if let Some(path) = self.cli.screenshot.clone() {
             let (pw, ph) = (1280u32, 720u32);
             let (vp, cam) = self.camera(pw as f32 / ph as f32);
@@ -601,6 +736,21 @@ impl ApplicationHandler for App {
                     Key::Character(c @ ("1" | "2" | "3" | "4")) => self.mode = parse_mode(c),
                     Key::Character("]") => self.lod += 1,
                     Key::Character("[") => self.lod = self.lod.saturating_sub(1),
+                    Key::Character("c") => {
+                        self.overlay.enabled = !self.overlay.enabled;
+                        if self.overlay.enabled && self.mode == Mode::Grey {
+                            self.mode = Mode::Slot(0);
+                        }
+                    }
+                    Key::Character("k") => {
+                        self.overlay.colour_mode = (self.overlay.colour_mode + 1) % COLOUR_MODES.len();
+                        if let Some(scene) = &mut self.scene {
+                            for (_, m) in self.overlay.meshes.drain() {
+                                scene.remove_mesh(m);
+                            }
+                        }
+                        tracing::info!("collision colouring: {}", COLOUR_MODES[self.overlay.colour_mode]);
+                    }
                     Key::Character("f") => {
                         self.fly = match self.fly.take() {
                             Some(_) => None,
@@ -637,6 +787,11 @@ impl ApplicationHandler for App {
                     if let Some(f) = &mut self.fly {
                         f.eye += dir_from(f.yaw, 0.0) * 150.0 * dt;
                     }
+                }
+                if let Some(car) = &mut self.drop {
+                    let n = car.clock.advance(Duration::from_secs_f32(dt));
+                    car.step(n);
+                    self.orbit.center = car.sim.pos;
                 }
                 if let Some(f) = &mut self.fly {
                     let fwd = dir_from(f.yaw, f.pitch);
@@ -680,6 +835,92 @@ impl ApplicationHandler for App {
     }
 }
 
+const WHITE_TEXTURE: u64 = u64::MAX - 1;
+const IDENTITY: InstanceMatrix = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+
+/// Collision debug overlay: polygons flat-coloured by a chosen attribute.
+#[derive(Default)]
+struct Overlay {
+    enabled: bool,
+    only: bool,
+    world: Option<CollisionWorld>,
+    /// soup id -> mesh id, for the current colour mode
+    meshes: HashMap<u32, usize>,
+    colour_mode: usize,
+    white_uploaded: bool,
+}
+
+const COLOUR_MODES: [&str; 6] = ["walkability", "props byte 0", "props byte 1", "props byte 2", "props byte 3", "tail byte 0"];
+
+fn hash_colour(v: u8) -> [u8; 4] {
+    // Spread byte values over hues.
+    let h = (v as f32 * 137.508).rem_euclid(360.0) / 60.0;
+    let x = 1.0 - (h.rem_euclid(2.0) - 1.0).abs();
+    let (r, g, b) = match h as u32 {
+        0 => (1.0, x, 0.0),
+        1 => (x, 1.0, 0.0),
+        2 => (0.0, 1.0, x),
+        3 => (0.0, x, 1.0),
+        4 => (x, 0.0, 1.0),
+        _ => (1.0, 0.0, x),
+    };
+    [(r * 220.0 + 30.0) as u8, (g * 220.0 + 30.0) as u8, (b * 220.0 + 30.0) as u8, 255]
+}
+
+fn load_collision(inst: &Install) -> Result<CollisionWorld> {
+    let file = inst.file_index("WORLDCOL.BIN").context("WORLDCOL.BIN missing")?;
+    let mut w = CollisionWorld::default();
+    for id in inst.ids_of_type(file, 0x43)? {
+        let l = inst.load(id, Some(file))?;
+        match collision_bp::parse_soup_list(&l.main) {
+            Ok(list) => w.add_list(list),
+            Err(e) => tracing::warn!("collision list {id:#x}: {e}"),
+        }
+    }
+    tracing::info!("collision: {} soups, {} triangles", w.soup_count(), w.triangle_count());
+    Ok(w)
+}
+
+fn soup_mesh(s: &collision_bp::Soup, mode: usize) -> MeshData {
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    for p in &s.polys {
+        let a = s.vertices[p.v[0] as usize];
+        let b = s.vertices[p.v[1] as usize];
+        let c = s.vertices[p.v[2] as usize];
+        let tris: Vec<[[f32; 3]; 3]> = match p.v3 {
+            Some(i3) => vec![[a, b, c], [b, s.vertices[i3 as usize], c]], // strip order: diagonal 1-2
+            None => vec![[a, b, c]],
+        };
+        for t in tris {
+            let (u, v) = (Vec3::from(t[1]) - Vec3::from(t[0]), Vec3::from(t[2]) - Vec3::from(t[0]));
+            let mut n = u.cross(v).normalize_or_zero();
+            if n.y < 0.0 {
+                n = -n; // draw facing up-ish for consistent lighting; collision is double-sided
+            }
+            let col = match mode {
+                0 => {
+                    if n.y > 0.7 {
+                        [70, 200, 90, 255]
+                    } else if n.y > 0.3 {
+                        [200, 170, 60, 255]
+                    } else {
+                        [200, 70, 70, 255]
+                    }
+                }
+                1..=4 => hash_colour(p.props.to_le_bytes()[mode - 1]),
+                _ => hash_colour(p.tail[0]),
+            };
+            let base = vertices.len() as u32;
+            for q in t {
+                vertices.push(Vertex { pos: q, nrm: n.to_array(), uv: [0.0, 0.0], color: col });
+            }
+            indices.extend([base, base + 1, base + 2]);
+        }
+    }
+    MeshData { vertices, indices, slots: [Some(WHITE_TEXTURE), None, None, None], cutout: false }
+}
+
 fn parse_pair(s: &str) -> Option<(f32, f32)> {
     let v: Vec<f32> = s.split(',').filter_map(|t| t.trim().parse().ok()).collect();
     (v.len() == 2).then(|| (v[0], v[1]))
@@ -694,7 +935,7 @@ fn main() -> Result<()> {
     let mut loader = ModelLoader::new(inst);
     loader.hide_white = !cli.show_white;
 
-    let mut orbit = Orbit { yaw: cli.yaw, pitch: cli.pitch, dist: 10.0, center: Vec3::ZERO, radius: 5.0 };
+    let mut orbit = Orbit { yaw: cli.yaw, pitch: cli.pitch, dist: 10.0, center: Vec3::ZERO, radius: 5.0, near: 0.25, far: 100.0 };
     let mut fly = None;
     let content = if cli.world {
         let world = WorldIndex::build(inst)?;
@@ -728,14 +969,56 @@ fn main() -> Result<()> {
         orbit.center = (lo + hi) * 0.5;
         orbit.radius = ((hi - lo).length() * 0.5).max(0.1);
         orbit.dist = orbit.radius * 2.0;
+        orbit.near = orbit.radius * 0.05;
+        orbit.far = orbit.radius * 20.0;
         Content::Vehicle(parts)
     };
+
+    let mut drop = None;
+    if cli.drop_car {
+        if !cli.world {
+            bail!("--drop-car needs --world");
+        }
+        let (x, z) = cli.at.as_deref().and_then(parse_pair).unwrap_or((2000.0, -1100.0));
+        let ground = load_collision(inst)?;
+        let hit = ground.raycast([x, 600.0, z], [0.0, -1.0, 0.0], 2000.0).with_context(|| format!("no ground under ({x}, {z})"))?;
+        tracing::info!("ground at ({x}, {z}): y={:.2}, normal={:?}", hit.point[1], hit.normal);
+        let body = vehicle_parts(inst, &cli.vehicle, false)?;
+        let (wheel_model, wheel_file, placements) = wheel_info(inst, &cli.vehicle)?;
+        let wheels = placements
+            .iter()
+            .map(|w| vehicle_sim::WheelDef { hub: Vec3::from(w.position), radius: w.scale[1] * 0.5 })
+            .collect();
+        let mut sim = vehicle_sim::Sim::new(vehicle_sim::Params::placeholder(), wheels, Vec3::ZERO);
+        let com_h = sim.rest_com_height();
+        sim.pos = Vec3::new(x, hit.point[1] + com_h + cli.drop_height, z);
+        sim.rot = glam::Quat::from_rotation_y(cli.car_heading.to_radians());
+        tracing::info!("car dropped from {:.1} m above the road, rest CoM height {com_h:.3} m", cli.drop_height);
+        orbit.center = sim.pos;
+        orbit.dist = 9.0;
+        orbit.near = 0.3;
+        orbit.far = cli.draw_distance * 2.0 + 200.0;
+        fly = None;
+        drop = Some(DropCar {
+            body,
+            wheel_model,
+            wheel_file,
+            placements,
+            sim,
+            com_h,
+            ground,
+            trace: Vec::new(),
+            clock: platform::clock::FixedClock::new(SIM_HZ),
+        });
+    }
 
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut app = App {
         mode: parse_mode(&cli.mode),
         lod: cli.lod,
+        drop,
+        overlay: Overlay { enabled: cli.collision, only: cli.collision_only, colour_mode: cli.col_mode.min(5), ..Default::default() },
         streamer: Streamer {
             loader,
             gpu: HashMap::new(),
@@ -768,6 +1051,21 @@ fn main() -> Result<()> {
         error: None,
     };
     let _ = app.inst;
+    // Headless trace: run the simulation, write the CSV, and exit without opening a window.
+    if let Some(path) = app.cli.dump_vehicle.clone() {
+        let Some(car) = &mut app.drop else { bail!("--dump-vehicle needs --drop-car") };
+        let n = if app.cli.sim_steps > 0 { app.cli.sim_steps } else { 600 };
+        car.step(n);
+        let mut out = String::from("step,px,py,pz,qx,qy,qz,qw,vx,vy,vz,wx,wy,wz,comp0,comp1,comp2,comp3\n");
+        for l in &car.trace {
+            out.push_str(l);
+            out.push('\n');
+        }
+        std::fs::write(&path, out)?;
+        let (p, v) = (car.sim.pos, car.sim.lin_vel);
+        tracing::info!("wrote {} steps to {}; final pos ({:.3}, {:.3}, {:.3}) speed {:.4} m/s", n, path.display(), p.x, p.y, p.z, v.length());
+        return Ok(());
+    }
     event_loop.run_app(&mut app)?;
     match app.error {
         Some(e) => Err(e),

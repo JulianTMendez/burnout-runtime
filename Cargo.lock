@@ -425,6 +425,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "collision_bp"
+version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "colorchoice"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2282,6 +2289,7 @@ dependencies = [
  "bp_texture",
  "bundle",
  "clap",
+ "collision_bp",
  "platform",
  "png",
 ]
@@ -2403,6 +2411,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
+name = "vehicle_sim"
+version = "0.1.0"
+dependencies = [
+ "glam",
+]
+
+[[package]]
 name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2421,11 +2436,13 @@ dependencies = [
  "bp_world",
  "bundle",
  "clap",
+ "collision_bp",
  "glam",
  "platform",
  "png",
  "renderer",
  "tracing",
+ "vehicle_sim",
  "winit",
 ]
 
