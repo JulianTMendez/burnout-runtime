@@ -1,0 +1,11 @@
+[package]
+name = "bp_world"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+assets.workspace = true
+bp_model.workspace = true
+bp_material.workspace = true
+bp_texture.workspace = true
+tracing.workspace = true

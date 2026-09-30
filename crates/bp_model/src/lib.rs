@@ -51,6 +51,8 @@ pub mod semantic {
     pub const POSITION: u32 = 1;
     pub const NORMAL: u32 = 3;
     pub const UV0: u32 = 6;
+    /// 4-byte element (format 5); LIKELY a baked vertex colour, byte order UNKNOWN.
+    pub const COLOR: u32 = 0x0e;
 }
 
 /// Element format codes. 2 = float3 and 1 = float2 are STRONG; 5 and 8 unknown.
@@ -200,6 +202,11 @@ impl Renderable {
         hits.all(|s| s == first).then_some(first)
     }
 
+    pub fn read_bytes4(&self, stride: u32, vertex: u32, offset: u32) -> Option<[u8; 4]> {
+        let at = vertex as usize * stride as usize + offset as usize;
+        self.vertex_bytes.get(at..at + 4).map(|b| b.try_into().unwrap())
+    }
+
     pub fn read_f32s<const N: usize>(&self, stride: u32, vertex: u32, offset: u32) -> Option<[f32; N]> {
         let at = vertex as usize * stride as usize + offset as usize;
         let b = self.vertex_bytes.get(at..at + N * 4)?;
@@ -300,6 +307,8 @@ pub struct DecodedMesh {
     pub positions: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
     pub uvs: Vec<[f32; 2]>,
+    /// Raw 4 bytes of the colour element (255,255,255,255 when the mesh has none).
+    pub colors: Vec<[u8; 4]>,
     pub indices: Vec<u32>,
 }
 
@@ -344,11 +353,13 @@ pub fn decode_mesh(
     let po = d.find(semantic::POSITION)?.offset;
     let no = d.find(semantic::NORMAL).map(|e| e.offset);
     let uo = d.find(semantic::UV0).map(|e| e.offset);
+    let co = d.find(semantic::COLOR).filter(|e| e.format == 5).map(|e| e.offset);
     let mut out = DecodedMesh::default();
     for v in m.base_vertex..m.base_vertex + m.num_vertices {
         out.positions.push(r.read_f32s::<3>(stride, v, po)?);
         out.normals.push(no.and_then(|o| r.read_f32s::<3>(stride, v, o)).unwrap_or([0.0, 1.0, 0.0]));
         out.uvs.push(uo.and_then(|o| r.read_f32s::<2>(stride, v, o)).unwrap_or([0.0, 0.0]));
+        out.colors.push(co.and_then(|o| r.read_bytes4(stride, v, o)).unwrap_or([255; 4]));
     }
     for t in 0..m.triangle_count {
         let i = (m.start_index + t * 3) as usize;

@@ -5,7 +5,7 @@
 use bundle::{Bundle, BundleError, ENTRY_LEN, HEADER_LEN};
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io::Read,
     path::{Path, PathBuf},
     rc::Rc,
@@ -39,8 +39,18 @@ pub struct Install {
     pub files: Vec<PathBuf>,
     /// id -> [(file index, entry index, type id)]
     index: HashMap<u64, Vec<(u32, u32, u32)>>,
-    cache: RefCell<HashMap<u32, Rc<Vec<u8>>>>,
+    cache: RefCell<Cache>,
 }
+
+/// Bundle files kept in memory, evicted oldest-first above `CACHE_LIMIT` bytes.
+#[derive(Default)]
+struct Cache {
+    files: HashMap<u32, Rc<Vec<u8>>>,
+    order: VecDeque<u32>,
+    bytes: usize,
+}
+
+const CACHE_LIMIT: usize = 768 << 20;
 
 impl Install {
     /// Scan every bundle header under `root` (skipping the third-party
@@ -61,7 +71,7 @@ impl Install {
         }
         tracing::info!("indexed {} bundles, {} resource ids", bundles.len(), index.len());
         let files = files;
-        Ok(Install { root: root.to_path_buf(), files, index, cache: RefCell::new(HashMap::new()) })
+        Ok(Install { root: root.to_path_buf(), files, index, cache: RefCell::new(Cache::default()) })
     }
 
     pub fn file_index(&self, relative: &str) -> Option<u32> {
@@ -84,13 +94,23 @@ impl Install {
     }
 
     fn bytes(&self, file: u32) -> Result<Rc<Vec<u8>>, AssetError> {
-        if let Some(b) = self.cache.borrow().get(&file) {
+        if let Some(b) = self.cache.borrow().files.get(&file) {
             return Ok(b.clone());
         }
         let path = &self.files[file as usize];
         let data = std::fs::read(path).map_err(|source| AssetError::Io { path: path.clone(), source })?;
         let rc = Rc::new(data);
-        self.cache.borrow_mut().insert(file, rc.clone());
+        let mut c = self.cache.borrow_mut();
+        c.bytes += rc.len();
+        c.order.push_back(file);
+        c.files.insert(file, rc.clone());
+        while c.bytes > CACHE_LIMIT && c.order.len() > 1 {
+            if let Some(old) = c.order.pop_front() {
+                if let Some(v) = c.files.remove(&old) {
+                    c.bytes -= v.len();
+                }
+            }
+        }
         Ok(rc)
     }
 

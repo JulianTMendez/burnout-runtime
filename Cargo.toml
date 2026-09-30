@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/platform", "crates/bundle", "crates/bp_texture", "crates/bp_model", "crates/bp_material", "crates/bp_vehicle", "crates/assets", "crates/viewer", "crates/renderer", "crates/app", "crates/tools"]
+members = ["crates/platform", "crates/bundle", "crates/bp_texture", "crates/bp_model", "crates/bp_material", "crates/bp_vehicle", "crates/bp_world", "crates/assets", "crates/viewer", "crates/renderer", "crates/app", "crates/tools"]
 
 [workspace.package]
 version = "0.1.0"
@@ -30,6 +30,7 @@ bp_texture = { path = "crates/bp_texture" }
 bp_model = { path = "crates/bp_model" }
 bp_material = { path = "crates/bp_material" }
 bp_vehicle = { path = "crates/bp_vehicle" }
+bp_world = { path = "crates/bp_world" }
 assets = { path = "crates/assets" }
 png = "0.17"
 platform = { path = "crates/platform" }

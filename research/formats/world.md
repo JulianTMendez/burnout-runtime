@@ -24,5 +24,10 @@ Evidence: 81,469 instances plotted give a map-shaped point cloud; a 150 m region
 - Road surface / terrain: large white slabs in the render are ground pieces whose sampler slot 1 is not the diffuse or whose texture is white; not investigated. Big quads with far-flung vertices also show up (a green plane in TRK_UNIT100 spans a large area).
 - Streaming rules, LOD switching, visibility.
 
-## Viewer
-`bp-viewer --region x,z,radius` (world metres) loads and draws all instances of all units in range (each instance's geometry is duplicated; fine for a few hundred instances, not for the whole city). `F` toggles a fly camera (WASD, Q/E down/up, Shift fast, drag to look). Whole-city rendering needs GPU instancing, culling and streaming (Phase 8).
+## Streaming viewer (implemented)
+`bp-viewer --world [--at x,z] [--height h] [--draw-distance m]`: `bp_world::WorldIndex` reads all 81,469 instances once (~2 s) into a 128 m xz grid; each frame the viewer queries the cells around the camera, culls by distance and view frustum (model bounding sphere x instance scale), picks a LOD by distance (0 <120 m, 1 <300, 2 <550, else 3), loads missing models on the main thread within a 12 ms per-frame budget, and draws one instanced draw call per mesh. GPU memory is budgeted (default 1.5 GiB, env `BP_GPU_BUDGET_MB`) with least-recently-used eviction of models and their textures; the bundle-file cache is capped at 768 MiB.
+Measured (RTX 2060, release build, `--autofly`): flying 6 km across the city at 150 m/s in 40 s gives median frame 6.9 ms (vsync-capped), p99 8.5-10 ms, occasional single-frame hitches up to 100 ms when a large model loads; a 200 MB budget evicted 266 of 655 loaded models and held residency at 175 MB. A 40 s default-budget flight only ever needed ~200 MB.
+Meshes whose first texture is a tiny pure-white swatch (308 meshes in a 150 m sample) are hidden by default: they are proxy slabs hiding the real road surface (`--show-white` to keep). Textures whose alpha is partly clear are alpha-tested (foliage, fences); HEURISTIC, since some textures store other data in alpha.
+
+## Older viewer note
+`bp-viewer --region x,z,radius` (world metres) loads and draws all instances of all units in range (each instance's geometry is duplicated; fine for a few hundred instances, not for the whole city). `F` toggles a fly camera (WASD, Q/E down/up, Shift fast, drag to look). 

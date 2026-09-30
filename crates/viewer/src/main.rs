@@ -1,20 +1,26 @@
-//! bp-viewer: orbit-camera viewer for a vehicle from the user's install.
+//! bp-viewer: vehicle and world viewer for the user's install.
 //!
-//! Keys: G grey, N normals, 1-4 show that texture slot (magenta = mesh has no
-//! texture in the slot), [ / ] previous / next LOD. Left-drag orbits, wheel zooms.
+//! Vehicle (default): orbit camera. `--world`: streaming fly camera over Paradise City.
+//! Keys: G grey, N normals, V toggle baked vertex colours, 1-4 show that texture slot
+//! (magenta = mesh has none), F toggle fly camera (WASD, Q/E down/up, Shift fast, drag
+//! to look), [ / ] LOD (vehicle) or LOD bias (world), Esc quit.
 //! `--screenshot out.png` renders one frame offscreen and exits.
 
 use anyhow::{bail, Context, Result};
 use assets::Install;
-use bp_material::{texture_of_state, Material};
-use bp_model::{Model, Renderable, VertexDescriptor};
-use bp_texture::TextureHeader;
+use bp_world::{ModelLoader, PreparedModel, WorldIndex};
 use clap::Parser;
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Vec3, Vec4};
 use platform::install;
-use renderer::scene::{MeshData, Mode, Scene, TextureData, Vertex, SLOTS};
+use renderer::scene::{InstanceMatrix, MeshData, Mode, Scene, TextureData, Vertex};
 use renderer::Renderer;
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use winit::{
     application::ApplicationHandler,
     dpi::PhysicalPosition,
@@ -26,7 +32,8 @@ use winit::{
 
 const TYPE_MODEL: u32 = 0x2a;
 const TYPE_SPEC: u32 = 0x10006;
-const TYPE_VDESC: u32 = 0x0a;
+/// Time allowed per frame for loading models on the main thread.
+const LOAD_BUDGET: Duration = Duration::from_millis(12);
 
 #[derive(Parser)]
 struct Cli {
@@ -36,211 +43,80 @@ struct Cli {
     /// Vehicle graphics file under VEHICLES/, e.g. VEH_CARBB1GT_GR.BIN
     #[arg(long, default_value = "VEH_CARBB1GT_GR.BIN")]
     vehicle: String,
+    /// Fixed LOD for vehicles (0 = best); LOD bias in the world
     #[arg(long, default_value_t = 0)]
     lod: usize,
-    /// Show a track unit instead of a vehicle, e.g. TRK_UNIT100_GR.BNDL
-    #[arg(long)]
-    unit: Option<String>,
-    /// Show all instances within radius of a point, "x,z,radius" in world metres
-    #[arg(long, allow_hyphen_values = true)]
-    region: Option<String>,
     /// Do not add the wheels
     #[arg(long)]
     no_wheels: bool,
+    /// Stream and draw the world instead of a vehicle
+    #[arg(long)]
+    world: bool,
+    /// World start position "x,z" (metres); default: downtown
+    #[arg(long, allow_hyphen_values = true)]
+    at: Option<String>,
+    /// World camera height above the local ground estimate
+    #[arg(long, default_value_t = 60.0)]
+    height: f32,
+    /// World draw distance in metres
+    #[arg(long, default_value_t = 700.0)]
+    draw_distance: f32,
+    /// Test mode: fly forward at 150 m/s for this many seconds, log frame-time statistics, exit
+    #[arg(long)]
+    autofly: Option<f32>,
+    /// Keep the pure-white proxy meshes (hidden by default)
+    #[arg(long)]
+    show_white: bool,
     /// Render one frame offscreen to this PNG and exit
     #[arg(long)]
     screenshot: Option<PathBuf>,
     /// With --screenshot: grey | normals | 1..4
-    #[arg(long, default_value = "grey")]
+    #[arg(long, default_value = "1")]
     mode: String,
-    #[arg(long, default_value_t = 35.0)]
+    #[arg(long, default_value_t = 35.0, allow_hyphen_values = true)]
     yaw: f32,
-    #[arg(long, default_value_t = 15.0)]
+    #[arg(long, default_value_t = 15.0, allow_hyphen_values = true)]
     pitch: f32,
 }
 
-struct Built {
-    meshes: Vec<MeshData>,
-    textures: HashMap<u64, TextureData>,
-    center: Vec3,
-    radius: f32,
-    skipped_meshes: usize,
-    untextured_meshes: usize,
+// ---------------------------------------------------------------- content
+
+/// A placed model: which model, the bundle to prefer, and its transform.
+struct Placed {
+    model: u64,
+    file: u32,
+    matrix: Mat4,
 }
 
-fn build(inst: &Install, vehicle: &str, lod: usize, wheels: bool) -> Result<Built> {
+fn vehicle_parts(inst: &Install, vehicle: &str, wheels: bool) -> Result<Vec<Placed>> {
     let file = inst
         .file_index(&format!("VEHICLES/{vehicle}"))
         .with_context(|| format!("VEHICLES/{vehicle} not found in the install"))?;
     let spec_id = *inst.ids_of_type(file, TYPE_SPEC)?.first().context("no graphics spec in this file")?;
     let spec_res = inst.load(spec_id, Some(file))?;
     let spec = bp_model::GraphicsSpec::parse(&spec_res.main, &spec_res.imports)?;
-
-    let mut b = Built {
-        meshes: vec![],
-        textures: HashMap::new(),
-        center: Vec3::ZERO,
-        radius: 1.0,
-        skipped_meshes: 0,
-        untextured_meshes: 0,
-    };
-    let mut cx = Acc::new();
-    for part in &spec.parts {
-        // Our 16 floats are row-major with row-vector convention (v * A); reading them as
-        // glam columns yields A^T, which is the column-form transform.
-        add_model(&mut b, &mut cx, inst, file, part.model, Mat4::from_cols_array(&part.matrix), lod)?;
-    }
-    tracing::info!("body bounds min {:?} max {:?}", cx.lo, cx.hi);
+    // Our 16 floats are row-major with row-vector convention (v * A); reading them as
+    // glam columns yields A^T, which is the column-form transform.
+    let mut parts: Vec<Placed> = spec
+        .parts
+        .iter()
+        .map(|p| Placed { model: p.model, file, matrix: Mat4::from_cols_array(&p.matrix) })
+        .collect();
     if wheels {
-        match add_wheels(&mut b, &mut cx, inst, file, vehicle, lod) {
-            Ok(n) => tracing::info!("added {n} wheels"),
+        match wheel_parts(inst, vehicle) {
+            Ok(w) => {
+                tracing::info!("added {} wheels", w.len());
+                parts.extend(w);
+            }
             Err(e) => tracing::warn!("wheels not added: {e:#}"),
         }
     }
-    let (lo, hi) = (cx.lo, cx.hi);
-    if b.meshes.is_empty() {
-        bail!("nothing to draw");
-    }
-    b.center = (lo + hi) * 0.5;
-    b.radius = ((hi - lo).length() * 0.5).max(0.1);
-    Ok(b)
+    Ok(parts)
 }
 
-/// A model decoded once, ready to be instanced with different transforms.
-struct Prepared {
-    meshes: Vec<(bp_model::DecodedMesh, [Option<u64>; SLOTS])>,
-    skipped: usize,
-}
-
-/// Running state while accumulating parts.
-struct Acc {
-    material_cache: HashMap<u64, [Option<u64>; SLOTS]>,
-    prepared: HashMap<(u64, usize), Option<std::rc::Rc<Prepared>>>,
-    lo: Vec3,
-    hi: Vec3,
-}
-
-impl Acc {
-    fn new() -> Self {
-        Acc { material_cache: HashMap::new(), prepared: HashMap::new(), lo: Vec3::splat(f32::MAX), hi: Vec3::splat(f32::MIN) }
-    }
-}
-
-/// Decode LOD `lod` of a model. Everything it references (renderable, materials,
-/// textures) is resolved preferring the bundle the model itself lives in.
-fn prepare_model(b: &mut Built, cx: &mut Acc, inst: &Install, prefer: u32, model_id: u64, lod: usize) -> Option<std::rc::Rc<Prepared>> {
-    if let Some(p) = cx.prepared.get(&(model_id, lod)) {
-        return p.clone();
-    }
-    let result = (|| -> Result<Option<Prepared>> {
-        let Ok(model_res) = inst.load(model_id, Some(prefer)) else { return Ok(None) };
-        if model_res.type_id != TYPE_MODEL {
-            return Ok(None);
-        }
-        let file = model_res.file;
-        let descriptor_of = |id: u64| {
-            let l = inst.load(id, Some(file)).ok().filter(|l| l.type_id == TYPE_VDESC)?;
-            VertexDescriptor::parse(&l.main).ok()
-        };
-        let model = Model::parse(&model_res.main, &model_res.imports)?;
-        let Some(&rid) = model.lods.get(lod).or(model.lods.last()) else { return Ok(None) };
-        let rres = inst.load(rid, Some(file))?;
-        let rend = Renderable::parse(&rres.main, &rres.gfx, &rres.imports)?;
-        let mut out = Prepared { meshes: vec![], skipped: 0 };
-        for mesh in &rend.meshes {
-            let Some(dm) = bp_model::decode_mesh(&rend, mesh, descriptor_of) else {
-                out.skipped += 1;
-                continue;
-            };
-            let slots = match mesh.material {
-                Some(mid) => *cx.material_cache.entry(mid).or_insert_with(|| resolve_slots(inst, file, mid, &mut b.textures)),
-                None => [None; SLOTS],
-            };
-            out.meshes.push((dm, slots));
-        }
-        Ok(Some(out))
-    })();
-    let p = match result {
-        Ok(p) => p.map(std::rc::Rc::new),
-        Err(e) => {
-            tracing::debug!("model {model_id:#x}: {e:#}");
-            None
-        }
-    };
-    cx.prepared.insert((model_id, lod), p.clone());
-    p
-}
-
-/// Add LOD `lod` of one model transformed by `m`. Returns false when the model
-/// could not be loaded.
-fn add_model(b: &mut Built, cx: &mut Acc, inst: &Install, prefer: u32, model_id: u64, m: Mat4, lod: usize) -> Result<bool> {
-    let Some(prep) = prepare_model(b, cx, inst, prefer, model_id, lod) else { return Ok(false) };
-    b.skipped_meshes += prep.skipped;
-    for (dm, slots) in &prep.meshes {
-        let vertices: Vec<Vertex> = dm
-            .positions
-            .iter()
-            .zip(&dm.normals)
-            .zip(&dm.uvs)
-            .map(|((p, n), uv)| {
-                let pos = m.transform_point3(Vec3::from(*p));
-                let nrm = m.transform_vector3(Vec3::from(*n)).normalize_or_zero();
-                cx.lo = cx.lo.min(pos);
-                cx.hi = cx.hi.max(pos);
-                Vertex { pos: pos.to_array(), nrm: nrm.to_array(), uv: *uv }
-            })
-            .collect();
-        if slots.iter().all(Option::is_none) {
-            b.untextured_meshes += 1;
-        }
-        b.meshes.push(MeshData { vertices, indices: dm.indices.clone(), slots: *slots });
-    }
-    Ok(true)
-}
-
-/// Track unit: instance list (type 0x23). Records are 0x50 bytes from the offset
-/// in word 0: `+0 model import slot`, `+0x10/+0x20/+0x30` rotation rows (3 floats
-/// each), `+0x40` translation; world-space, row-vector convention. LIKELY.
-fn build_unit(inst: &Install, unit: &str, lod: usize) -> Result<Built> {
-    let file = inst.file_index(unit).with_context(|| format!("{unit} not found"))?;
-    let mut b = Built { meshes: vec![], textures: HashMap::new(), center: Vec3::ZERO, radius: 1.0, skipped_meshes: 0, untextured_meshes: 0 };
-    let mut cx = Acc::new();
-    let mut placed = 0;
-    let mut missing = 0;
-    for id in inst.ids_of_type(file, 0x23)? {
-        let l = inst.load(id, Some(file))?;
-        let first = u32::from_le_bytes(l.main[0..4].try_into()?) as usize;
-        for (model, off) in &l.imports {
-            let r = *off as usize;
-            if r < first || r + 0x50 > l.main.len() {
-                continue;
-            }
-            let f = |o: usize| f32::from_le_bytes(l.main[r + o..r + o + 4].try_into().unwrap());
-            let m = Mat4::from_cols_array(&[
-                f(0x10), f(0x14), f(0x18), 0.0, //
-                f(0x20), f(0x24), f(0x28), 0.0, //
-                f(0x30), f(0x34), f(0x38), 0.0, //
-                f(0x40), f(0x44), f(0x48), 1.0,
-            ]);
-            if add_model(&mut b, &mut cx, inst, file, *model, m, lod)? {
-                placed += 1;
-            } else {
-                missing += 1;
-            }
-        }
-    }
-    tracing::info!("unit {unit}: {placed} instances placed, {missing} not loadable");
-    if b.meshes.is_empty() {
-        bail!("nothing to draw");
-    }
-    b.center = (cx.lo + cx.hi) * 0.5;
-    b.radius = ((cx.hi - cx.lo).length() * 0.5).max(0.1);
-    Ok(b)
-}
-
-/// Place the vehicle's wheel model at its four hub positions.
-/// Wheel choice comes from the vehicle list; positions from the attribute block.
-fn add_wheels(b: &mut Built, cx: &mut Acc, inst: &Install, file: u32, vehicle: &str, lod: usize) -> Result<usize> {
+/// The vehicle's wheel model at its four hub positions.
+/// Wheel choice comes from the vehicle list; placement from the attribute block.
+fn wheel_parts(inst: &Install, vehicle: &str) -> Result<Vec<Placed>> {
     let id = vehicle.strip_prefix("VEH_").and_then(|v| v.strip_suffix("_GR.BIN")).context("unexpected vehicle file name")?;
     let list_file = inst.file_index("VEHICLES/VEHICLELIST.BUNDLE").context("VEHICLELIST.BUNDLE missing")?;
     let list_id = *inst.ids_of_type(list_file, 0x10005)?.first().context("no vehicle list")?;
@@ -249,60 +125,186 @@ fn add_wheels(b: &mut Built, cx: &mut Acc, inst: &Install, file: u32, vehicle: &
     let wheel_name = bp_vehicle::wheel_file_name(&entry.wheel).with_context(|| format!("cannot map wheel {:?}", entry.wheel))?;
     let wfile = inst.file_index(&format!("WHEELS/{wheel_name}")).with_context(|| format!("WHEELS/{wheel_name} missing"))?;
     tracing::info!("wheel {:?} -> {wheel_name}", entry.wheel);
-
     let at_file = inst.file_index(&format!("VEHICLES/VEH_{id}_AT.BIN")).context("attribute file missing")?;
     let at_id = *inst.ids_of_type(at_file, 0x1001c)?.first().context("no attribute block")?;
     let placements = bp_vehicle::wheel_placements(&inst.load(at_id, Some(at_file))?.main).context("wheel placements implausible")?;
-
     let model = *inst.ids_of_type(wfile, TYPE_MODEL)?.first().context("no model in wheel bundle")?;
-    let _ = file;
-    let mut n = 0;
-    for w in placements {
-        let p = w.position;
-        // The wheel model is authored for one side; the other side is turned around Y.
-        let flip = if p[0] < 0.0 { Mat4::from_rotation_y(std::f32::consts::PI) } else { Mat4::IDENTITY };
-        // AT hub y is relative to the physics origin (~0.76 m above the model's ground plane on
-        // this car, differing per car), so instead rest the tyre on the ground: hub y = radius.
-        let hub = Vec3::new(p[0], w.scale[1] * 0.5, p[2]);
-        let m = Mat4::from_translation(hub) * flip * Mat4::from_scale(Vec3::from(w.scale));
-        if add_model(b, cx, inst, wfile, model, m, lod)? {
-            n += 1;
-        }
-    }
-    Ok(n)
+    Ok(placements
+        .iter()
+        .map(|w| {
+            let p = w.position;
+            // The wheel model is authored for one side; the other side is turned around Y.
+            let flip = if p[0] < 0.0 { Mat4::from_rotation_y(std::f32::consts::PI) } else { Mat4::IDENTITY };
+            // AT hub y is in physics space (differs from model space by a per-car amount), so rest
+            // the tyre on the ground instead: hub y = radius.
+            let hub = Vec3::new(p[0], w.scale[1] * 0.5, p[2]);
+            Placed { model, file: wfile, matrix: Mat4::from_translation(hub) * flip * Mat4::from_scale(Vec3::from(w.scale)) }
+        })
+        .collect())
 }
 
-/// material -> texture states (sampler order) -> textures, decoded to RGBA8.
-fn resolve_slots(inst: &Install, file: u32, material: u64, textures: &mut HashMap<u64, TextureData>) -> [Option<u64>; SLOTS] {
-    let mut out = [None; SLOTS];
-    let Ok(mat) = inst.load(material, Some(file)) else { return out };
-    let parsed = Material::parse(&mat.imports, |id| inst.type_of(id, Some(file)));
-    for (slot, ts_id) in parsed.texture_states.iter().take(SLOTS).enumerate() {
-        let Ok(ts) = inst.load(*ts_id, Some(file)) else { continue };
-        let Some(tex_id) = texture_of_state(&ts.imports) else { continue };
-        if !textures.contains_key(&tex_id) {
-            let decoded = inst.load(tex_id, Some(ts.file)).ok().and_then(|t| {
-                let h = TextureHeader::parse(&t.main).ok()?;
-                let rgba = h.decode_mip0(&t.gfx).ok()?;
-                Some(TextureData { width: h.width, height: h.height, rgba })
-            });
-            match decoded {
-                Some(d) => {
-                    textures.insert(tex_id, d);
-                }
-                None => continue,
+enum Content {
+    Vehicle(Vec<Placed>),
+    World(WorldIndex),
+}
+
+// ---------------------------------------------------------------- GPU model cache
+
+struct GpuModel {
+    meshes: Vec<usize>,
+    center: Vec3,
+    radius: f32,
+    /// Approximate GPU bytes of the meshes.
+    bytes: usize,
+    /// Texture keys this model's meshes reference.
+    textures: Vec<u64>,
+    last_used: std::cell::Cell<u64>,
+}
+
+struct Streamer {
+    loader: ModelLoader<'static>,
+    gpu: HashMap<(u64, usize), Option<Rc<GpuModel>>>,
+    lod_counts: HashMap<u64, usize>,
+    tex_bytes: HashMap<u64, usize>,
+    loaded_models: usize,
+    skipped_meshes: usize,
+    hidden_white: usize,
+    frame: u64,
+    /// texture key -> (meshes using it, bytes)
+    tex_refs: HashMap<u64, (usize, usize)>,
+    gpu_bytes: usize,
+    evicted_models: usize,
+}
+
+/// Approximate GPU memory allowed for streamed meshes and textures.
+fn gpu_budget() -> usize {
+    std::env::var("BP_GPU_BUDGET_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1536) << 20
+}
+
+impl Streamer {
+    fn to_mesh_data(m: &bp_world::PreparedMesh) -> MeshData {
+        let d = &m.mesh;
+        let vertices = (0..d.positions.len())
+            .map(|i| Vertex { pos: d.positions[i], nrm: d.normals[i], uv: d.uvs[i], color: d.colors[i] })
+            .collect();
+        MeshData { vertices, indices: d.indices.clone(), slots: m.slots, cutout: m.cutout }
+    }
+
+    /// Free least-recently-used models (and textures nothing else uses) when over budget.
+    /// Models used this frame are never evicted.
+    fn evict(&mut self, scene: &mut Scene) {
+        let budget = gpu_budget();
+        if self.gpu_bytes <= budget {
+            return;
+        }
+        let target = budget / 4 * 3;
+        let mut candidates: Vec<(u64, Rc<GpuModel>)> = Vec::new();
+        for g in self.gpu.values().flatten() {
+            if g.last_used.get() < self.frame && !candidates.iter().any(|(_, c)| Rc::ptr_eq(c, g)) {
+                candidates.push((g.last_used.get(), g.clone()));
             }
         }
-        out[slot] = Some(tex_id);
+        candidates.sort_by_key(|(t, _)| *t);
+        for (_, g) in candidates {
+            if self.gpu_bytes <= target {
+                break;
+            }
+            for &m in &g.meshes {
+                scene.remove_mesh(m);
+            }
+            self.gpu_bytes -= g.bytes;
+            for k in &g.textures {
+                if let Some(e) = self.tex_refs.get_mut(k) {
+                    e.0 -= 1;
+                    if e.0 == 0 {
+                        self.gpu_bytes -= e.1;
+                        scene.remove_texture(*k);
+                        self.loader.forget_texture(*k);
+                        self.tex_refs.remove(k);
+                    }
+                }
+            }
+            self.gpu.retain(|_, v| v.as_ref().is_none_or(|x| !Rc::ptr_eq(x, &g)));
+            self.evicted_models += 1;
+        }
     }
-    out
+
+    /// Get (loading if needed and allowed by `deadline`) a model at the wanted LOD.
+    fn get(
+        &mut self,
+        r: &Renderer,
+        scene: &mut Scene,
+        model: u64,
+        file: u32,
+        lod: usize,
+        deadline: Option<Instant>,
+    ) -> Option<Rc<GpuModel>> {
+        let lod = self.lod_counts.get(&model).map_or(lod, |&n| lod.min(n.saturating_sub(1)));
+        if let Some(g) = self.gpu.get(&(model, lod)) {
+            if let Some(m) = g {
+                m.last_used.set(self.frame);
+            }
+            return g.clone();
+        }
+        if deadline.is_some_and(|d| Instant::now() > d) {
+            return None; // over budget: try again next frame
+        }
+        let prepared: Option<PreparedModel> = self.loader.load(model, file, lod);
+        for (key, t) in self.loader.take_new_textures() {
+            self.tex_bytes.insert(key, t.rgba.len());
+            if !scene.has_texture(key) {
+                scene.add_texture(r, key, &TextureData { width: t.width, height: t.height, rgba: t.rgba });
+            }
+        }
+        let result = prepared.map(|p| {
+            self.lod_counts.insert(model, p.lod_count);
+            self.skipped_meshes += p.skipped_meshes;
+            self.hidden_white += p.hidden_white_meshes;
+            self.loaded_models += 1;
+            let mut bytes = 0;
+            let mut textures: Vec<u64> = Vec::new();
+            let meshes = p
+                .meshes
+                .iter()
+                .map(|m| {
+                    bytes += m.mesh.positions.len() * std::mem::size_of::<Vertex>() + m.mesh.indices.len() * 4;
+                    for k in m.slots.iter().flatten() {
+                        if !textures.contains(k) {
+                            textures.push(*k);
+                        }
+                    }
+                    scene.add_mesh(r, &Self::to_mesh_data(m))
+                })
+                .collect();
+            for k in &textures {
+                let tb = self.tex_bytes.get(k).copied().unwrap_or(0);
+                let e = self.tex_refs.entry(*k).or_insert((0, tb));
+                if e.0 == 0 {
+                    self.gpu_bytes += e.1;
+                }
+                e.0 += 1;
+            }
+            self.gpu_bytes += bytes;
+            Rc::new(GpuModel {
+                meshes,
+                center: Vec3::new(p.sphere[0], p.sphere[1], p.sphere[2]),
+                radius: p.sphere[3],
+                bytes,
+                textures,
+                last_used: std::cell::Cell::new(self.frame),
+            })
+        });
+        // Key under the LOD actually loaded so repeated requests share one copy.
+        let effective = self.lod_counts.get(&model).map_or(lod, |&n| lod.min(n.saturating_sub(1)));
+        self.gpu.insert((model, effective), result.clone());
+        if effective != lod {
+            self.gpu.insert((model, lod), result.clone());
+        }
+        result
+    }
 }
 
-struct Orbit {
-    yaw: f32,
-    pitch: f32,
-    dist: f32,
-}
+// ---------------------------------------------------------------- cameras
 
 fn dir_from(yaw: f32, pitch: f32) -> Vec3 {
     Vec3::new(
@@ -310,6 +312,25 @@ fn dir_from(yaw: f32, pitch: f32) -> Vec3 {
         pitch.to_radians().sin(),
         pitch.to_radians().cos() * yaw.to_radians().cos(),
     )
+}
+
+struct Orbit {
+    yaw: f32,
+    pitch: f32,
+    dist: f32,
+    center: Vec3,
+    radius: f32,
+}
+
+impl Orbit {
+    fn eye(&self) -> Vec3 {
+        self.center + dir_from(self.yaw, self.pitch) * self.dist
+    }
+
+    fn view_proj(&self, aspect: f32) -> Mat4 {
+        let view = Mat4::look_at_rh(self.eye(), self.center, Vec3::Y);
+        Mat4::perspective_rh(45f32.to_radians(), aspect, self.radius * 0.05, self.radius * 20.0) * view
+    }
 }
 
 /// Free-fly camera: `forward = dir_from(yaw, pitch)`.
@@ -320,141 +341,151 @@ struct Fly {
 }
 
 impl Fly {
-    fn view_proj(&self, aspect: f32, radius: f32) -> Mat4 {
+    fn view_proj(&self, aspect: f32, far: f32) -> Mat4 {
         let view = Mat4::look_at_rh(self.eye, self.eye + dir_from(self.yaw, self.pitch), Vec3::Y);
-        Mat4::perspective_rh(60f32.to_radians(), aspect, 0.3, radius * 20.0) * view
+        Mat4::perspective_rh(60f32.to_radians(), aspect, 0.3, far) * view
     }
 }
 
-impl Orbit {
-    fn eye(&self, center: Vec3) -> Vec3 {
-        center + dir_from(self.yaw, self.pitch) * self.dist
+/// Frustum planes (normalised) from a view-projection matrix.
+fn frustum(vp: Mat4) -> [Vec4; 6] {
+    let r = |i: usize| vp.row(i);
+    let mut p = [r(3) + r(0), r(3) - r(0), r(3) + r(1), r(3) - r(1), r(3) + r(2), r(3) - r(2)];
+    for pl in &mut p {
+        *pl /= pl.truncate().length().max(1e-6);
     }
-
-    fn view_proj(&self, center: Vec3, aspect: f32, radius: f32) -> Mat4 {
-        let eye = self.eye(center);
-        let view = Mat4::look_at_rh(eye, center, Vec3::Y);
-        let proj = Mat4::perspective_rh(45f32.to_radians(), aspect, radius * 0.05, radius * 20.0);
-        proj * view
-    }
+    p
 }
 
-/// Every track unit file, sorted by name.
-fn unit_files(inst: &Install) -> Vec<u32> {
-    (0..inst.files.len() as u32)
-        .filter(|&i| {
-            let n = inst.files[i as usize].file_name().and_then(|n| n.to_str()).unwrap_or("");
-            n.starts_with("TRK_UNIT") && n.ends_with("_GR.BNDL")
-        })
-        .collect()
+fn sphere_visible(planes: &[Vec4; 6], c: Vec3, r: f32) -> bool {
+    planes.iter().all(|p| p.truncate().dot(c) + p.w >= -r)
 }
 
-/// Instances of type-0x23 lists from all units within `radius` (xz plane) of `(cx, cz)`.
-fn build_region(inst: &Install, cx_: f32, cz_: f32, radius: f32, lod: usize) -> Result<Built> {
-    let mut b = Built { meshes: vec![], textures: HashMap::new(), center: Vec3::ZERO, radius: 1.0, skipped_meshes: 0, untextured_meshes: 0 };
-    let mut cx = Acc::new();
-    let (mut placed, mut missing) = (0, 0);
-    for file in unit_files(inst) {
-        for id in inst.ids_of_type(file, 0x23)? {
-            let l = inst.load(id, Some(file))?;
-            let first = u32::from_le_bytes(l.main[0..4].try_into()?) as usize;
-            for (model, off) in &l.imports {
-                let r = *off as usize;
-                if r < first || r + 0x50 > l.main.len() {
-                    continue;
-                }
-                let f = |o: usize| f32::from_le_bytes(l.main[r + o..r + o + 4].try_into().unwrap());
-                let (px, pz) = (f(0x40), f(0x48));
-                if (px - cx_).hypot(pz - cz_) > radius {
-                    continue;
-                }
-                let m = Mat4::from_cols_array(&[
-                    f(0x10), f(0x14), f(0x18), 0.0, //
-                    f(0x20), f(0x24), f(0x28), 0.0, //
-                    f(0x30), f(0x34), f(0x38), 0.0, //
-                    f(0x40), f(0x44), f(0x48), 1.0,
-                ]);
-                if add_model(&mut b, &mut cx, inst, file, *model, m, lod)? {
-                    placed += 1;
-                } else {
-                    missing += 1;
-                }
-            }
-        }
-    }
-    tracing::info!("region ({cx_}, {cz_}) r={radius}: {placed} instances placed, {missing} not loadable");
-    if b.meshes.is_empty() {
-        bail!("nothing in that region");
-    }
-    b.center = (cx.lo + cx.hi) * 0.5;
-    b.radius = ((cx.hi - cx.lo).length() * 0.5).max(0.1);
-    Ok(b)
-}
-
-fn build_any(inst: &Install, cli: &Cli) -> Result<Built> {
-    build_any_lod(inst, cli, cli.lod)
-}
-
-fn build_any_lod(inst: &Install, cli: &Cli, lod: usize) -> Result<Built> {
-    if let Some(r) = &cli.region {
-        let v: Vec<f32> = r.split(',').filter_map(|t| t.trim().parse().ok()).collect();
-        if v.len() != 3 {
-            bail!("--region expects x,z,radius");
-        }
-        return build_region(inst, v[0], v[1], v[2], lod);
-    }
-    match &cli.unit {
-        Some(u) => build_unit(inst, u, lod),
-        None => build(inst, &cli.vehicle, lod, !cli.no_wheels),
-    }
-}
-
-fn parse_mode(s: &str) -> Mode {
-    match s {
-        "normals" => Mode::Normals,
-        "1" | "2" | "3" | "4" => Mode::Slot(s.parse::<usize>().unwrap() - 1),
-        _ => Mode::Grey,
-    }
-}
+// ---------------------------------------------------------------- app
 
 struct App {
     cli: Cli,
-    inst: Install,
-    built: Built,
-    lod: usize,
+    content: Content,
+    streamer: Streamer,
+    inst: &'static Install,
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
     scene: Option<Scene>,
     orbit: Orbit,
     fly: Option<Fly>,
-    keys: std::collections::HashSet<KeyCode>,
-    last_frame: std::time::Instant,
+    keys: HashSet<KeyCode>,
+    last_frame: Instant,
+    frame_times: Vec<f32>,
+    started: Instant,
+    all_frames: Vec<f32>,
+    last_title: Instant,
     mode: Mode,
+    lod: usize,
     dragging: bool,
     last_cursor: Option<PhysicalPosition<f64>>,
     error: Option<anyhow::Error>,
 }
 
 impl App {
-    fn title(&self) -> String {
+    fn camera(&self, aspect: f32) -> (Mat4, Vec3) {
+        match &self.fly {
+            Some(f) => (f.view_proj(aspect, self.cli.draw_distance * 2.0 + 200.0), f.eye),
+            None => (self.orbit.view_proj(aspect), self.orbit.eye()),
+        }
+    }
+
+    /// Work out what to draw this frame, loading models within `deadline`.
+    fn collect(&mut self, vp: Mat4, cam: Vec3, deadline: Option<Instant>) -> Vec<(usize, Vec<InstanceMatrix>)> {
+        let (Some(r), Some(scene)) = (&self.renderer, &mut self.scene) else { return vec![] };
+        let mut per_mesh: HashMap<usize, Vec<InstanceMatrix>> = HashMap::new();
+        match &self.content {
+            Content::Vehicle(parts) => {
+                for p in parts {
+                    if let Some(g) = self.streamer.get(r, scene, p.model, p.file, self.lod, deadline) {
+                        for &m in &g.meshes {
+                            per_mesh.entry(m).or_default().push(p.matrix.to_cols_array());
+                        }
+                    }
+                }
+            }
+            Content::World(world) => {
+                let planes = frustum(vp);
+                let mut ids = Vec::new();
+                // Query a little beyond the draw distance: big models start outside it.
+                world.query(cam.x, cam.z, self.cli.draw_distance + 250.0, &mut ids);
+                let bias = self.lod;
+                for i in ids {
+                    let ins = &world.instances[i as usize];
+                    let pos = Vec3::from(ins.position);
+                    // Radius is unknown until the model loads; assume a modest one.
+                    let known = self.streamer.lod_counts.contains_key(&ins.model);
+                    let mut radius = 40.0 * ins.scale.max(0.1);
+                    let mut lod = 0;
+                    let mut model_center = pos;
+                    let dist0 = (pos - cam).length();
+                    if known {
+                        // Cached at LOD 0: use its sphere for culling.
+                        if let Some(Some(g)) = self.streamer.gpu.get(&(ins.model, 0)) {
+                            model_center = Mat4::from_cols_array(&ins.matrix).transform_point3(g.center);
+                            radius = g.radius * ins.scale;
+                        }
+                    }
+                    let d = ((model_center - cam).length() - radius).max(0.0);
+                    if d > self.cli.draw_distance || !sphere_visible(&planes, model_center, radius) {
+                        continue;
+                    }
+                    if d > 120.0 {
+                        lod = 1;
+                    }
+                    if d > 300.0 {
+                        lod = 2;
+                    }
+                    if d > 550.0 {
+                        lod = 3;
+                    }
+                    let _ = dist0;
+                    let lod = lod + bias;
+                    if let Some(g) = self.streamer.get(r, scene, ins.model, ins.file, lod, deadline) {
+                        for &m in &g.meshes {
+                            per_mesh.entry(m).or_default().push(ins.matrix);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(scene) = &mut self.scene {
+            self.streamer.evict(scene);
+        }
+        self.streamer.frame += 1;
+        per_mesh.into_iter().collect()
+    }
+
+    fn title(&self, fps: f32) -> String {
         let m = match self.mode {
             Mode::Grey => "grey".to_string(),
             Mode::Normals => "normals".to_string(),
             Mode::Slot(s) => format!("texture slot {}", s + 1),
         };
-        format!("bp-viewer  {}  LOD {}  [{m}]  {} meshes  {}", self.cli.vehicle, self.lod, self.built.meshes.len(), if self.fly.is_some() { "fly: WASD QE, shift = fast" } else { "F = fly" })
+        let (inst, draws) = self.scene.as_ref().map_or((0, 0), |s| (s.last_instances, s.last_draws));
+        let what = if self.cli.world { "world".to_string() } else { self.cli.vehicle.clone() };
+        format!(
+            "bp-viewer  {what}  LOD {}  [{m}]  {fps:.0} fps  {inst} mesh-instances / {draws} draws  {} models ({} evicted) {} textures  {:.0} MB  {}",
+            self.lod,
+            self.streamer.loaded_models,
+            self.streamer.evicted_models,
+            self.scene.as_ref().map_or(0, |s| s.texture_count()),
+            self.streamer.gpu_bytes as f32 / 1048576.0,
+            if self.fly.is_some() { "fly: WASD QE shift" } else { "F = fly" }
+        )
     }
+}
 
-    fn rebuild(&mut self) {
-        match build_any_lod(&self.inst, &self.cli, self.lod) {
-            Ok(b) => {
-                self.built = b;
-                if let Some(r) = &self.renderer {
-                    self.scene = Some(Scene::new(r, &self.built.meshes, &self.built.textures));
-                }
-            }
-            Err(e) => tracing::warn!("rebuild failed: {e}"),
-        }
+fn parse_mode(s: &str) -> Mode {
+    match s {
+        "normals" => Mode::Normals,
+        "grey" => Mode::Grey,
+        "1" | "2" | "3" | "4" => Mode::Slot(s.parse::<usize>().unwrap() - 1),
+        _ => Mode::Grey,
     }
 }
 
@@ -473,29 +504,42 @@ impl ApplicationHandler for App {
             let r = Renderer::new(w.clone())?;
             Ok((w, r))
         });
-        match res {
-            Ok((w, r)) => {
-                self.scene = Some(Scene::new(&r, &self.built.meshes, &self.built.textures));
-                if let Some(path) = self.cli.screenshot.clone() {
-                    let (pw, ph) = (1280u32, 720u32);
-                    let vp = self.orbit.view_proj(self.built.center, pw as f32 / ph as f32, self.built.radius);
-                    let rgba = self.scene.as_ref().unwrap().capture(&r, pw, ph, vp, self.mode, [0.08, 0.10, 0.14]);
-                    let f = std::io::BufWriter::new(std::fs::File::create(&path).expect("create png"));
-                    let mut enc = png_encoder(f, pw, ph);
-                    enc.write_image_data(&rgba).expect("write png");
-                    tracing::info!("wrote {}", path.display());
-                    el.exit();
-                    return;
-                }
-                w.set_title(&self.title());
-                self.window = Some(w);
-                self.renderer = Some(r);
-            }
+        let (w, r) = match res {
+            Ok(x) => x,
             Err(e) => {
                 self.error = Some(e);
                 el.exit();
+                return;
             }
+        };
+        self.scene = Some(Scene::new(&r));
+        self.renderer = Some(r);
+        if let Some(path) = self.cli.screenshot.clone() {
+            let (pw, ph) = (1280u32, 720u32);
+            let (vp, cam) = self.camera(pw as f32 / ph as f32);
+            let draws = self.collect(vp, cam, None);
+            let (r, scene) = (self.renderer.as_ref().unwrap(), self.scene.as_mut().unwrap());
+            let rgba = scene.capture(r, pw, ph, vp, self.mode, [0.08, 0.10, 0.14], &draws);
+            let f = std::io::BufWriter::new(std::fs::File::create(&path).expect("create png"));
+            let mut e = png::Encoder::new(f, pw, ph);
+            e.set_color(png::ColorType::Rgba);
+            e.set_depth(png::BitDepth::Eight);
+            e.write_header().expect("png header").write_image_data(&rgba).expect("write png");
+            tracing::info!(
+                "wrote {} ({} mesh-instances, {} draws, {} models, {} textures, {} meshes skipped, {} white proxies hidden)",
+                path.display(),
+                scene.last_instances,
+                scene.last_draws,
+                self.streamer.loaded_models,
+                scene.texture_count(),
+                self.streamer.skipped_meshes,
+                self.streamer.hidden_white
+            );
+            el.exit();
+            return;
         }
+        w.set_title(&self.title(0.0));
+        self.window = Some(w);
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, ev: WindowEvent) {
@@ -532,7 +576,7 @@ impl ApplicationHandler for App {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,
                 };
-                self.orbit.dist = (self.orbit.dist * (1.0 - d * 0.1)).clamp(self.built.radius * 0.3, self.built.radius * 15.0);
+                self.orbit.dist = (self.orbit.dist * (1.0 - d * 0.1)).clamp(self.orbit.radius * 0.3, self.orbit.radius * 15.0);
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 if let PhysicalKey::Code(c) = event.physical_key {
@@ -546,37 +590,54 @@ impl ApplicationHandler for App {
                     return;
                 }
                 match event.logical_key.as_ref() {
-                    Key::Character("f") => {
-                        self.fly = match self.fly.take() {
-                            Some(_) => None,
-                            None => {
-                                let eye = self.orbit.eye(self.built.center);
-                                Some(Fly { eye, yaw: self.orbit.yaw + 180.0, pitch: -self.orbit.pitch })
-                            }
-                        };
-                    }
                     Key::Named(NamedKey::Escape) => el.exit(),
                     Key::Character("g") => self.mode = Mode::Grey,
                     Key::Character("n") => self.mode = Mode::Normals,
-                    Key::Character(c @ ("1" | "2" | "3" | "4")) => self.mode = parse_mode(c),
-                    Key::Character("]") => {
-                        self.lod += 1;
-                        self.rebuild();
+                    Key::Character("v") => {
+                        if let Some(s) = &mut self.scene {
+                            s.vertex_colors = !s.vertex_colors;
+                        }
                     }
-                    Key::Character("[") => {
-                        self.lod = self.lod.saturating_sub(1);
-                        self.rebuild();
+                    Key::Character(c @ ("1" | "2" | "3" | "4")) => self.mode = parse_mode(c),
+                    Key::Character("]") => self.lod += 1,
+                    Key::Character("[") => self.lod = self.lod.saturating_sub(1),
+                    Key::Character("f") => {
+                        self.fly = match self.fly.take() {
+                            Some(_) => None,
+                            None => Some(Fly { eye: self.orbit.eye(), yaw: self.orbit.yaw + 180.0, pitch: -self.orbit.pitch }),
+                        };
                     }
                     _ => {}
                 }
-                if let Some(w) = &self.window {
-                    w.set_title(&self.title());
-                }
             }
             WindowEvent::RedrawRequested => {
-                let now = std::time::Instant::now();
+                let now = Instant::now();
                 let dt = (now - self.last_frame).as_secs_f32().min(0.1);
                 self.last_frame = now;
+                self.frame_times.push(dt);
+                self.all_frames.push(dt);
+                if let Some(secs) = self.cli.autofly {
+                    if self.started.elapsed().as_secs_f32() > secs {
+                        let mut t = self.all_frames.clone();
+                        t.sort_by(|a, b| a.total_cmp(b));
+                        let n = t.len();
+                        tracing::info!(
+                            "autofly: {n} frames, median {:.1} ms, p99 {:.1} ms, max {:.1} ms, {} models loaded ({} evicted), {} textures resident, {:.0} MB",
+                            t[n / 2] * 1e3,
+                            t[(n * 99 / 100).min(n - 1)] * 1e3,
+                            t[n - 1] * 1e3,
+                            self.streamer.loaded_models,
+                            self.streamer.evicted_models,
+                            self.scene.as_ref().map_or(0, |s| s.texture_count()),
+                            self.streamer.gpu_bytes as f32 / 1048576.0
+                        );
+                        el.exit();
+                        return;
+                    }
+                    if let Some(f) = &mut self.fly {
+                        f.eye += dir_from(f.yaw, 0.0) * 150.0 * dt;
+                    }
+                }
                 if let Some(f) = &mut self.fly {
                     let fwd = dir_from(f.yaw, f.pitch);
                     let right = fwd.cross(Vec3::Y).normalize_or_zero();
@@ -588,15 +649,27 @@ impl ApplicationHandler for App {
                     if k(KeyCode::KeyA) { v -= right; }
                     if k(KeyCode::KeyE) { v += Vec3::Y; }
                     if k(KeyCode::KeyQ) { v -= Vec3::Y; }
-                    let speed = if k(KeyCode::ShiftLeft) { 120.0 } else { 25.0 };
+                    let base = if self.cli.world { 80.0 } else { self.orbit.radius * 0.5 };
+                    let speed = if k(KeyCode::ShiftLeft) { base * 5.0 } else { base };
                     f.eye += v.normalize_or_zero() * speed * dt;
                 }
-                if let (Some(r), Some(s)) = (&mut self.renderer, &self.scene) {
-                    let vp = match &self.fly {
-                        Some(f) => f.view_proj(r.aspect(), self.built.radius),
-                        None => self.orbit.view_proj(self.built.center, r.aspect(), self.built.radius),
-                    };
-                    s.render(r, vp, self.mode, [0.08, 0.10, 0.14]);
+                if let Some(r) = &self.renderer {
+                    let aspect = r.aspect();
+                    let (vp, cam) = self.camera(aspect);
+                    let draws = self.collect(vp, cam, Some(Instant::now() + LOAD_BUDGET));
+                    if let (Some(r), Some(s)) = (&mut self.renderer, &mut self.scene) {
+                        s.render(r, vp, self.mode, [0.08, 0.10, 0.14], &draws);
+                    }
+                }
+                if now - self.last_title > Duration::from_millis(500) {
+                    self.last_title = now;
+                    let avg = self.frame_times.iter().sum::<f32>() / self.frame_times.len().max(1) as f32;
+                    self.frame_times.clear();
+                    let title = self.title(1.0 / avg.max(1e-4));
+                    tracing::debug!("{title}");
+                    if let Some(w) = &self.window {
+                        w.set_title(&title);
+                    }
                 }
                 if let Some(w) = &self.window {
                     w.request_redraw();
@@ -607,49 +680,94 @@ impl ApplicationHandler for App {
     }
 }
 
-fn png_encoder(
-    f: std::io::BufWriter<std::fs::File>,
-    w: u32,
-    h: u32,
-) -> png::Writer<std::io::BufWriter<std::fs::File>> {
-    let mut e = png::Encoder::new(f, w, h);
-    e.set_color(png::ColorType::Rgba);
-    e.set_depth(png::BitDepth::Eight);
-    e.write_header().expect("png header")
+fn parse_pair(s: &str) -> Option<(f32, f32)> {
+    let v: Vec<f32> = s.split(',').filter_map(|t| t.trim().parse().ok()).collect();
+    (v.len() == 2).then(|| (v[0], v[1]))
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let _log = platform::logging::init(std::path::Path::new("logs"), "bp_viewer");
     let root = install::detect(cli.game_dir.as_deref()).context("no Burnout Paradise install found (use --game-dir)")?;
-    let inst = Install::open(&root)?;
-    let built = build_any(&inst, &cli)?;
-    tracing::info!(
-        "{} meshes, {} textures, {} meshes skipped (unresolved layout), {} without textures",
-        built.meshes.len(),
-        built.textures.len(),
-        built.skipped_meshes,
-        built.untextured_meshes
-    );
+    // The install index lives for the whole process; leaking it keeps the loader simple.
+    let inst: &'static Install = Box::leak(Box::new(Install::open(&root)?));
+    let mut loader = ModelLoader::new(inst);
+    loader.hide_white = !cli.show_white;
+
+    let mut orbit = Orbit { yaw: cli.yaw, pitch: cli.pitch, dist: 10.0, center: Vec3::ZERO, radius: 5.0 };
+    let mut fly = None;
+    let content = if cli.world {
+        let world = WorldIndex::build(inst)?;
+        let (x, z) = cli.at.as_deref().and_then(parse_pair).unwrap_or((2000.0, -1100.0));
+        // Ground estimate: median y of instances near the start point.
+        let mut ids = Vec::new();
+        world.query(x, z, 120.0, &mut ids);
+        let mut ys: Vec<f32> = ids.iter().map(|&i| world.instances[i as usize].position[1]).collect();
+        ys.sort_by(|a, b| a.total_cmp(b));
+        let ground = ys.get(ys.len() / 2).copied().unwrap_or(0.0);
+        tracing::info!("start ({x}, {z}), ground estimate y={ground:.1}, {} instances nearby", ids.len());
+        fly = Some(Fly { eye: Vec3::new(x, ground + cli.height, z), yaw: cli.yaw, pitch: cli.pitch });
+        orbit.radius = 200.0;
+        Content::World(world)
+    } else {
+        let parts = vehicle_parts(inst, &cli.vehicle, !cli.no_wheels)?;
+        // Frame the vehicle: bounds from the parts' model spheres.
+        let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+        let mut probe = ModelLoader::new(inst);
+        for p in &parts {
+            if let Some(m) = probe.load(p.model, p.file, 0) {
+                let c = p.matrix.transform_point3(Vec3::new(m.sphere[0], m.sphere[1], m.sphere[2]));
+                let s = p.matrix.x_axis.truncate().length().max(p.matrix.y_axis.truncate().length()).max(p.matrix.z_axis.truncate().length());
+                lo = lo.min(c - Vec3::splat(m.sphere[3] * s));
+                hi = hi.max(c + Vec3::splat(m.sphere[3] * s));
+            }
+        }
+        if lo.x > hi.x {
+            bail!("nothing to draw");
+        }
+        orbit.center = (lo + hi) * 0.5;
+        orbit.radius = ((hi - lo).length() * 0.5).max(0.1);
+        orbit.dist = orbit.radius * 2.0;
+        Content::Vehicle(parts)
+    };
+
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut app = App {
-        orbit: Orbit { yaw: cli.yaw, pitch: cli.pitch, dist: built.radius * 2.6 },
-        fly: None,
-        keys: Default::default(),
-        last_frame: std::time::Instant::now(),
         mode: parse_mode(&cli.mode),
         lod: cli.lod,
+        streamer: Streamer {
+            loader,
+            gpu: HashMap::new(),
+            lod_counts: HashMap::new(),
+            tex_bytes: HashMap::new(),
+            loaded_models: 0,
+            skipped_meshes: 0,
+            hidden_white: 0,
+            frame: 0,
+            tex_refs: HashMap::new(),
+            gpu_bytes: 0,
+            evicted_models: 0,
+        },
         cli,
+        content,
         inst,
-        built,
         window: None,
         renderer: None,
         scene: None,
+        orbit,
+        fly,
+        keys: HashSet::new(),
+        last_frame: Instant::now(),
+        frame_times: Vec::new(),
+        started: Instant::now(),
+        all_frames: Vec::new(),
+        last_title: Instant::now(),
         dragging: false,
         last_cursor: None,
         error: None,
     };
+    let _ = app.inst;
     event_loop.run_app(&mut app)?;
     match app.error {
         Some(e) => Err(e),
