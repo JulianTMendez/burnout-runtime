@@ -27,6 +27,7 @@ pub const MAX_SKIN_POINTS: usize = 128;
 
 pub type Vec3 = [f32; 3];
 /// Four rows of a row-vector affine matrix (rotation rows 0-2, translation row 3); the 4th lane is padding.
+pub mod parts;
 pub mod solve;
 
 pub type Affine = [[f32; 4]; 4];

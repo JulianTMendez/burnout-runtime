@@ -100,6 +100,8 @@ pub struct DeformState {
     /// Times the chain bound was hit (diagnostic; expected to stay 0).
     pub chain_overruns: u32,
     skinned_tags: Vec<usize>,
+    /// Hinged and detached body parts.
+    pub(crate) sim: crate::parts::PartSim,
 }
 
 impl DeformState {
@@ -122,6 +124,7 @@ impl DeformState {
             limit_half,
             chain_overruns: 0,
             skinned_tags,
+            sim: crate::parts::PartSim::new(spec.parts.len()),
             spec,
         };
         st.update_tags();
@@ -149,6 +152,7 @@ impl DeformState {
             *c = s.offset;
         }
         self.peak_impulse.iter_mut().for_each(|p| *p = 0.0);
+        self.sim.reset();
         for (d, s) in self.driven.iter_mut().zip(&self.spec.driven) {
             d.pos = s.initial_position;
         }

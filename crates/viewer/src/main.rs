@@ -135,6 +135,9 @@ struct Cli {
     yaw: f32,
     #[arg(long, default_value_t = 15.0, allow_hyphen_values = true)]
     pitch: f32,
+    /// Orbit distance in metres (with --drop-car)
+    #[arg(long)]
+    dist: Option<f32>,
 }
 
 // ---------------------------------------------------------------- content
@@ -398,6 +401,11 @@ fn load_deform_spec(inst: &Install, vehicle: &str) -> Option<std::sync::Arc<bp_d
 /// A vehicle simulated on the collision world.
 struct DropCar {
     deform: Option<bp_deform::solve::DeformState>,
+    /// Graphics part index -> deformation IK part index.
+    ik_of_mesh: Vec<Option<usize>>,
+    parts_configured: bool,
+    /// Skin offsets frozen when a part came off (it keeps its dents).
+    frozen: HashMap<usize, Vec<Vec3>>,
     /// Seconds the car stays in the crashing state after a hard hit (full-strength deformation).
     crash_timer: f32,
     deform_dirty: bool,
@@ -504,6 +512,56 @@ impl DropCar {
             }
         }
         def.update();
+        let frame = bp_deform::parts::CarFrame { rot, pos, lin, ang };
+        let ground = &self.ground;
+        let world = |p: Vec3, r: f32| -> Vec<(Vec3, Vec3, f32)> {
+            ground.sphere_contacts(p.to_array(), r, 2).into_iter().map(|c| (Vec3::from(c.point), Vec3::from(c.normal), c.depth)).collect()
+        };
+        if self.parts_configured {
+            for e in def.step_parts(&frame, self.crash_timer > 0.0, dt, &world) {
+                tracing::info!("part {} (type {}) {} at {:.1?}", e.part, e.part_type, if e.hinged { "hinged loose" } else { "torn off" }, e.position);
+                self.deform_dirty = true;
+            }
+            def.step_free_parts(dt, &world);
+        }
+    }
+
+    /// Debug aid: hit the car with a synthetic impact and let the part model settle.
+    fn debug_dent(&mut self, speed: f32, side: &str) {
+        let frame = self.car_frame();
+        let ground = &self.ground;
+        let world = |p: Vec3, r: f32| -> Vec<(Vec3, Vec3, f32)> {
+            ground.sphere_contacts(p.to_array(), r, 2).into_iter().map(|c| (Vec3::from(c.point), Vec3::from(c.normal), c.depth)).collect()
+        };
+        let Some(d) = &mut self.deform else { return };
+        let (axis, pick): (Vec3, fn(&[f32; 3]) -> f32) = match side {
+            "rear" => (Vec3::Z, |o| -o[2]),
+            "left" => (Vec3::NEG_X, |o| o[0]),
+            "right" => (Vec3::X, |o| -o[0]),
+            _ => (Vec3::NEG_Z, |o| o[2]),
+        };
+        let best = (0..d.spec.sensors.len()).map(|i| pick(&d.spec.sensors[i].offset)).fold(f32::MIN, f32::max);
+        let hit: Vec<usize> = (0..d.spec.sensors.len()).filter(|&i| pick(&d.spec.sensors[i].offset) > best - 0.5).collect();
+        let mass = 1360.0f32;
+        for _ in 0..(speed as u32 + 4) {
+            for &i in &hit {
+                let imp = bp_deform::solve::Impulse { local: (axis * mass * speed * 0.6 / hit.len() as f32).to_array(), inv_inertia: 1.5 / mass, speed, dt: 1.0 / 60.0, set: bp_deform::solve::AbsorptionSet::Normal, crashing: true };
+                d.apply_impulse(i, &imp);
+            }
+            d.update();
+            for e in d.step_parts(&frame, true, 1.0 / 60.0, &world) {
+                tracing::info!("part {} (type {}) {}", e.part, e.part_type, if e.hinged { "hinged loose" } else { "torn off" });
+            }
+        }
+        for _ in 0..120 {
+            d.step_parts(&frame, false, 1.0 / 60.0, &world);
+            d.step_free_parts(1.0 / 60.0, &world);
+        }
+        self.deform_dirty = true;
+    }
+
+    fn car_frame(&self) -> bp_deform::parts::CarFrame {
+        bp_deform::parts::CarFrame { rot: glam::Mat3::from_quat(self.sim.rot()), pos: self.sim.pos(), lin: self.sim.lin_vel(), ang: self.sim.ang_vel() }
     }
 
     fn step(&mut self, n: u32) {
@@ -536,7 +594,16 @@ impl DropCar {
     fn placed(&self) -> Vec<Placed> {
         let sim = &self.sim;
         let world = Mat4::from_rotation_translation(sim.rot(), sim.pos()) * Mat4::from_translation(Vec3::new(0.0, -self.com_h, 0.0));
-        let mut out: Vec<Placed> = self.body.iter().map(|p| Placed { model: p.model, file: p.file, matrix: world * p.matrix }).collect();
+        let frame = self.car_frame();
+        let mut out: Vec<Placed> = self
+            .body
+            .iter()
+            .enumerate()
+            .map(|(k, p)| {
+                let loose = self.deform.as_ref().zip(self.ik_of_mesh.get(k).copied().flatten()).and_then(|(d, ip)| d.part_world_matrix(ip, &frame));
+                Placed { model: p.model, file: p.file, matrix: loose.unwrap_or(world * p.matrix) }
+            })
+            .collect();
         for (i, w) in self.placements.iter().enumerate() {
             let hub = sim.hub_now(i) + Vec3::Y * self.com_h;
             let flip = if w.position[0] < 0.0 { Mat4::from_rotation_y(std::f32::consts::PI) } else { Mat4::IDENTITY };
@@ -592,6 +659,8 @@ struct Streamer {
     /// Bundles holding vehicle parts: their vertex colours are not tints, and body paint is
     /// applied from `paint`.
     vehicle_files: HashSet<u32>,
+    /// The wheel bundle of the simulated car, if any.
+    wheel_file: Option<u32>,
     paint: [u8; 4],
 }
 
@@ -737,9 +806,15 @@ impl Streamer {
                             textures.push(*k);
                         }
                     }
-                    let data = Self::to_mesh_data(m, self.vehicle_files.contains(&file).then_some(self.paint));
+                    if std::env::var_os("BP_MESH_DEBUG").is_some() && self.vehicle_files.contains(&file) {
+                        eprintln!("mesh file {file} model {model:#x}: verts {} cutout {} blend {} shader {:?} slots {:?}", m.mesh.positions.len(), m.cutout, m.blend, m.shader, m.slots);
+                    }
+                    let mut data = Self::to_mesh_data(m, self.vehicle_files.contains(&file).then_some(self.paint));
+                    if self.wheel_file == Some(file) {
+                        data.cutout = false; // tyre and rim textures keep other data in alpha
+                    }
                     let id = scene.add_mesh(r, &data);
-                    skins.push((self.vehicle_files.contains(&file) && !m.mesh.skin.is_empty()).then(|| SkinSource { vertices: data.vertices.clone(), skin: m.mesh.skin.clone() }));
+                    skins.push(self.vehicle_files.contains(&file).then(|| SkinSource { vertices: data.vertices.clone(), skin: m.mesh.skin.clone() }));
                     id
                 })
                 .collect();
@@ -921,18 +996,50 @@ impl App {
     /// Skin the car's body meshes with the current deformation and upload them.
     fn upload_deformation(&mut self) {
         let (Some(r), Some(scene), Some(car)) = (&self.renderer, &mut self.scene, &mut self.drop) else { return };
-        let Some(def) = &car.deform else { return };
+        let Some(def) = &mut car.deform else { return };
+        if !car.parts_configured {
+            // the part model needs each panel's placement and box, which come from its loaded mesh
+            let mut geometry: Vec<Option<bp_deform::parts::PartGeometry>> = vec![None; def.spec.parts.len()];
+            let mut all = true;
+            for (k, p) in car.body.iter().enumerate() {
+                let Some(ip) = car.ik_of_mesh.get(k).copied().flatten() else { continue };
+                let Some(g) = self.streamer.get(r, scene, p.model, p.file, self.lod, None) else {
+                    all = false;
+                    continue;
+                };
+                let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+                for s in g.skins.iter().flatten() {
+                    for v in &s.vertices {
+                        lo = lo.min(Vec3::from(v.pos));
+                        hi = hi.max(Vec3::from(v.pos));
+                    }
+                }
+                geometry[ip] = Some(bp_deform::parts::PartGeometry { placement: p.matrix, bounds: (lo.x <= hi.x).then_some((lo, hi)) });
+            }
+            if all {
+                def.configure_parts(geometry, Vec3::new(0.0, car.com_h, 0.0));
+                car.parts_configured = true;
+            }
+        }
         let displaced = def.max_displacement() > 1e-4;
         if !displaced && !car.deform_dirty {
             return;
         }
         car.deform_dirty = displaced;
-        let offsets: Vec<Vec3> = def.skin_offsets().into_iter().map(Vec3::from).collect();
-        for p in &car.body {
+        let live: Vec<Vec3> = def.skin_offsets().into_iter().map(Vec3::from).collect();
+        for (k, p) in car.body.iter().enumerate() {
             let Some(g) = self.streamer.get(r, scene, p.model, p.file, self.lod, None) else { continue };
+            let ik = car.ik_of_mesh.get(k).copied().flatten();
+            let offsets = match ik {
+                Some(ip) if def.part_state(ip) == bp_deform::parts::PartState::Detached => car.frozen.entry(ip).or_insert_with(|| live.clone()),
+                _ => &live,
+            };
             let inv = glam::Mat3::from_mat4(p.matrix).inverse();
             for (mesh, src) in g.meshes.iter().zip(&g.skins) {
                 let Some(src) = src else { continue };
+                if src.skin.is_empty() {
+                    continue;
+                }
                 let mut verts = src.vertices.clone();
                 for (v, s) in verts.iter_mut().zip(&src.skin) {
                     let w = s.weights();
@@ -1175,25 +1282,6 @@ impl ApplicationHandler for App {
                 for _ in 0..180 {
                     car.update_camera(1.0 / 60.0, (0.0, 0.0), false);
                 }
-                if let (Some(speed), Some(d)) = (self.cli.dent, &mut car.deform) {
-                    let (axis, pick): (Vec3, fn(&[f32; 3]) -> f32) = match self.cli.dent_side.as_str() {
-                        "rear" => (Vec3::Z, |o| -o[2]),
-                        "left" => (Vec3::NEG_X, |o| o[0]),
-                        "right" => (Vec3::X, |o| -o[0]),
-                        _ => (Vec3::NEG_Z, |o| o[2]),
-                    };
-                    let best = (0..d.spec.sensors.len()).map(|i| pick(&d.spec.sensors[i].offset)).fold(f32::MIN, f32::max);
-                    let hit: Vec<usize> = (0..d.spec.sensors.len()).filter(|&i| pick(&d.spec.sensors[i].offset) > best - 0.5).collect();
-                    let mass = 1360.0f32;
-                    for _ in 0..(speed as u32 + 4) {
-                        for &i in &hit {
-                            let imp = bp_deform::solve::Impulse { local: (axis * mass * speed * 0.6 / hit.len() as f32).to_array(), inv_inertia: 1.5 / mass, speed, dt: 1.0 / 60.0, set: bp_deform::solve::AbsorptionSet::Normal, crashing: true };
-                            d.apply_impulse(i, &imp);
-                        }
-                        d.update();
-                    }
-                    car.deform_dirty = true;
-                }
                 if let Some(d) = &car.deform {
                     tracing::info!("deformation after {} steps: max sensor displacement {:.3} m, chain overruns {}", self.cli.sim_steps, d.max_displacement(), d.chain_overruns);
                 }
@@ -1202,8 +1290,14 @@ impl ApplicationHandler for App {
         if let Some(path) = self.cli.screenshot.clone() {
             let (pw, ph) = (1280u32, 720u32);
             let (vp, cam) = self.camera(pw as f32 / ph as f32);
-            let draws = self.collect(vp, cam, None);
+            let _ = self.collect(vp, cam, None);
             self.upload_deformation();
+            if let (Some(speed), Some(car)) = (self.cli.dent, &mut self.drop) {
+                car.debug_dent(speed, &self.cli.dent_side);
+            }
+            self.upload_deformation();
+            let (vp, cam) = self.camera(pw as f32 / ph as f32);
+            let draws = self.collect(vp, cam, None);
             let (r, scene) = (self.renderer.as_ref().unwrap(), self.scene.as_mut().unwrap());
             let rgba = scene.capture(r, pw, ph, vp, self.mode, [0.08, 0.10, 0.14], &draws);
             let f = std::io::BufWriter::new(std::fs::File::create(&path).expect("create png"));
@@ -1731,7 +1825,7 @@ fn main() -> Result<()> {
         sim.set_pose(Vec3::new(x, hit.point[1] + com_h + cli.drop_height, z), glam::Quat::from_rotation_y(cli.car_heading.to_radians()));
         tracing::info!("car dropped from {:.1} m above the road, rest CoM height {com_h:.3} m", cli.drop_height);
         orbit.center = sim.pos();
-        orbit.dist = 9.0;
+        orbit.dist = cli.dist.unwrap_or(9.0);
         orbit.near = 0.3;
         orbit.far = cli.draw_distance * 2.0 + 200.0;
         fly = None;
@@ -1742,8 +1836,20 @@ fn main() -> Result<()> {
             },
             |v| bp_camera::ChaseParams::from_record(&v),
         );
+        let deform_state = (!cli.legacy_physics).then(|| load_deform_spec(inst, &cli.vehicle)).flatten().map(bp_deform::solve::DeformState::new);
+        let mut ik_of_mesh = vec![None; body.len()];
+        if let Some(d) = &deform_state {
+            for (i, p) in d.spec.parts.iter().enumerate() {
+                if p.mesh_id >= 0 && (p.mesh_id as usize) < ik_of_mesh.len() {
+                    ik_of_mesh[p.mesh_id as usize] = Some(i);
+                }
+            }
+        }
         drop = Some(DropCar {
-            deform: (!cli.legacy_physics).then(|| load_deform_spec(inst, &cli.vehicle)).flatten().map(bp_deform::solve::DeformState::new),
+            ik_of_mesh,
+            parts_configured: false,
+            frozen: HashMap::new(),
+            deform: deform_state,
             crash_timer: 0.0,
             deform_dirty: false,
             camera: bp_camera::ChaseCamera::new(camera_params),
@@ -1776,6 +1882,7 @@ fn main() -> Result<()> {
     }
     let cli_no_crash_cam = cli.no_crash_cam;
     let cli_no_chase = cli.no_chase;
+    let wheel_file = drop.as_ref().map(|d| d.wheel_file);
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut app = App {
@@ -1796,6 +1903,7 @@ fn main() -> Result<()> {
             gpu_bytes: 0,
             evicted_models: 0,
             vehicle_files,
+            wheel_file,
             paint,
         },
         cli,

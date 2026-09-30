@@ -72,6 +72,19 @@ fn main() -> Result<()> {
         let big = offs.iter().enumerate().filter(|(_, o)| o.iter().any(|x| x.abs() > 0.02)).count();
         println!("skin rows displaced > 2 cm: {big} of {}", offs.len());
     }
+    if std::env::var_os("BP_PARTS").is_some() {
+        for (i, p) in s.parts.iter().enumerate() {
+            println!("part {i} mesh {} gfx {:?}", p.mesh_id, p.graphics_transform[3]);
+            println!("   bbox orient {:?}", p.bbox.orientation);
+            for (k, sp) in p.bbox.points.iter().enumerate() {
+                println!("   bp{k}: {:?} w {:?} bones {:?}", sp.vertex, sp.weights, sp.bones);
+            }
+            for j in &p.joints {
+                println!("   joint {:?}", j);
+            }
+            if i > 3 { break; }
+        }
+    }
     if cli.full {
         for (i, x) in s.sensors.iter().enumerate() {
             println!("sensor {i:2}: {x:?}");
