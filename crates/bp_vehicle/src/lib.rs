@@ -126,6 +126,11 @@ impl Record {
         self.data.get(off..off + 4).map(|b| f32::from_le_bytes(b.try_into().unwrap()))
     }
 
+    /// The float at a raw byte offset (for fields whose schema name does not match their use).
+    pub fn at_offset(&self, off: usize) -> Option<f32> {
+        self.at(off)
+    }
+
     /// A single float field by name, e.g. `"DrivingMass"`.
     pub fn get(&self, name: &str) -> Option<f32> {
         let (_, off, size) = self.fields.iter().find(|(n, ..)| *n == name)?;
@@ -333,6 +338,97 @@ impl Handling {
             speed_for_min_angle: g("SpeedForMinAngle")?,
             max_angle: g("MaxAngle")?,
             min_angle: g("MinAngle")?,
+        })
+    }
+}
+
+/// Everything the drift, steering and speed-dependent-damping code reads, by name.
+/// Source fields are given per member. Units: speeds in mph, angles in degrees,
+/// torques in N m, times in seconds (as authored).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DriftHandling {
+    // ---- drift record
+    pub min_speed_for_drift: f32,
+    pub steering_drift_scale_factor: f32,
+    pub counter_steering_drift_scale_factor: f32,
+    pub base_counter_steering_drift_scale_factor: f32,
+    pub braking_drift_scale_factor: f32,
+    pub gas_drift_scale_factor: f32,
+    pub time_to_cap_scale: f32,
+    pub capped_scale: f32,
+    pub drift_torque_fall_off: f32,
+    pub neutral_time_to_reduce_drift: f32,
+    pub side_force_scale_cutoff: f32,
+    pub side_force_angle_cutoff: f32,
+    pub side_force_speed_cutoff: f32,
+    pub side_force_peak_angle: f32,
+    pub side_force_magnitude: f32,
+    pub natural_drift_decay: f32,
+    pub natural_yaw_torque: f32,
+    pub natural_yaw_torque_cutoff_angle: f32,
+    pub drift_sideways_damping: f32,
+    pub drift_angular_damping: f32,
+    pub max_drift_angle: f32,
+    /// Field `ForcedDriftStartSlip`; the game loads it into the counter-steer torque scale lane.
+    pub counter_steer_torque_scale: f32,
+    pub initial_drift_push_time: f32,
+    /// Field `InitialDriftPushDynamicInc`; the game loads it into the max power-slide factor lane.
+    pub max_power_slide_factor: f32,
+    /// `DriftScaleToYawTorque`: Bezier control points A, B, C.
+    pub yaw_torque_curve: [f32; 3],
+    // ---- base record
+    /// `TorqueKickFromGasLetOff` is streamed from the base record's word at 0x20.
+    pub torque_kick_from_gas_let_off: f32,
+    pub max_speed: f32,
+    pub low_speed_driving_speed: f32,
+    pub high_speed_angular_damping: f32,
+    // ---- steering record
+    pub time_for_lock: f32,
+    pub straight_reaction_bias: f32,
+    pub steer_min_angle: f32,
+    pub steer_max_angle: f32,
+}
+
+impl Handling {
+    /// Drift-related parameters, or None if a required field is missing.
+    pub fn drift_params(&self) -> Option<DriftHandling> {
+        let d = |n: &str| self.drift.get(n);
+        let b = |n: &str| self.base.get(n);
+        let c = self.drift.vec3("DriftScaleToYawTorque")?;
+        Some(DriftHandling {
+            min_speed_for_drift: d("MinSpeedForDrift")?,
+            steering_drift_scale_factor: d("SteeringDriftScaleFactor")?,
+            counter_steering_drift_scale_factor: d("CounterSteeringDriftScaleFactor")?,
+            base_counter_steering_drift_scale_factor: d("BaseCounterSteeringDriftScaleFactor")?,
+            braking_drift_scale_factor: d("BrakingDriftScaleFactor")?,
+            gas_drift_scale_factor: d("GasDriftScaleFactor")?,
+            time_to_cap_scale: d("TimeToCapScale")?,
+            capped_scale: d("CappedScale")?,
+            drift_torque_fall_off: d("DriftTorqueFallOff")?,
+            neutral_time_to_reduce_drift: d("NeutralTimeToReduceDrift")?,
+            side_force_scale_cutoff: d("SideForceDirftScaleCutOff")?,
+            side_force_angle_cutoff: d("SideForceDriftAngleCutOff")?,
+            side_force_speed_cutoff: d("SideForceDriftSpeedCutOff")?,
+            side_force_peak_angle: d("SideForcePeakDriftAngle")?,
+            side_force_magnitude: d("SideForceMagnitude")?,
+            natural_drift_decay: d("NaturalDriftScaleDecay")?,
+            natural_yaw_torque: d("NaturalYawTorque")?,
+            natural_yaw_torque_cutoff_angle: d("NaturalYawTorqueCutOffAngle")?,
+            drift_sideways_damping: d("DriftSidewaysDamping")?,
+            drift_angular_damping: d("DriftAngularDamping")?,
+            max_drift_angle: d("DriftMaxAngle")?,
+            counter_steer_torque_scale: d("ForcedDriftStartSlip")?,
+            initial_drift_push_time: d("InitialDriftPushTime")?,
+            max_power_slide_factor: d("InitialDriftPushDynamicInc")?,
+            yaw_torque_curve: c,
+            torque_kick_from_gas_let_off: self.base.at_offset(0x20)?,
+            max_speed: b("MaxSpeed")?,
+            low_speed_driving_speed: b("LowSpeedDrivingSpeed")?,
+            high_speed_angular_damping: b("HighSpeedAngularDamping")?,
+            time_for_lock: self.steering.get("TimeForLock")?,
+            straight_reaction_bias: self.steering.get("StraightReactionBias")?,
+            steer_min_angle: self.steering.get("MinAngle")?,
+            steer_max_angle: self.steering.get("MaxAngle")?,
         })
     }
 }

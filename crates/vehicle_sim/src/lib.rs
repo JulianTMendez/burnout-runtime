@@ -12,6 +12,9 @@
 //!
 //! Coordinates: y up, x = up x forward, z forward. The body origin is the centre of mass.
 
+pub mod drift;
+
+use drift::{DriftContext, DriftControls, DriftParams, DriftState, Motion, MPS_TO_MPH};
 use glam::{Quat, Vec3};
 
 /// End-stop stiffness relative to the spring once the suspension is fully compressed.
@@ -147,7 +150,7 @@ pub struct TyreParams {
     pub long_force_bias: f32,
     pub long: GripCurve,
     pub lat: GripCurve,
-    /// Lateral curve while drifting: same as `lat` with this peak slip (drift model not built yet).
+    /// Lateral curve while drifting: same as `lat` with this peak slip.
     pub drift_peak_slip: f32,
     pub wheel_mass: f32,
 }
@@ -249,12 +252,24 @@ pub struct Drivetrain {
     pub rear_tyre: TyreParams,
 }
 
+/// Drift behaviour attached to a car (parameters + running state).
+#[derive(Debug, Clone)]
+pub struct DriftModel {
+    pub params: DriftParams,
+    pub state: DriftState,
+}
+
 #[derive(Debug, Clone)]
 pub struct Sim {
     pub params: Params,
     pub wheels: Vec<WheelDef>,
     pub state: Vec<WheelState>,
     pub drivetrain: Option<Drivetrain>,
+    /// When set, steering, the handbrake latch and drifting follow the game's drift model and
+    /// replace the simple steering rate of `SteeringParams`.
+    pub drift_model: Option<DriftModel>,
+    /// Average ground normal under the wheels last step (world up when airborne).
+    ground_normal: Vec3,
     pub inputs: Inputs,
     /// Current gear slot: 0 = reverse, 1..=5 forward.
     pub gear: usize,
@@ -277,6 +292,8 @@ impl Sim {
             wheels,
             state: vec![WheelState { length: travel, ..Default::default() }; n],
             drivetrain: None,
+            drift_model: None,
+            ground_normal: Vec3::Y,
             inputs: Inputs::default(),
             gear: 1,
             rpm: 1000.0,
@@ -348,13 +365,56 @@ impl Sim {
         let fwd_body = self.rot * Vec3::Z;
         let speed_fwd = self.lin_vel.dot(fwd_body);
 
-        // ---- steering and gearbox -------------------------------------------------------
+        // ---- drift model: handbrake latch, control remap, steering, drift forces --------
+        // Runs before the suspension and tyre passes, on last step's wheel states, as in the game.
+        let mut drift_force = Vec3::ZERO;
+        let mut drift_torque = Vec3::ZERO;
+        if let Some(mut dm) = self.drift_model.take() {
+            let speed_mph = speed_fwd * MPS_TO_MPH;
+            dm.state.update_handbrake(dt, if self.inputs.handbrake { 1.0 } else { 0.0 }, speed_mph);
+            let raw = DriftControls {
+                gas: self.inputs.throttle,
+                brake: self.inputs.brake,
+                steering: self.inputs.steer,
+                handbrake: if self.inputs.handbrake { 1.0 } else { 0.0 },
+            };
+            let c = dm.state.modify_controls(&dm.params, raw);
+            let rear: Vec<usize> = (0..n_wheels).filter(|&i| !self.wheels[i].steered).collect();
+            let ctx = DriftContext {
+                dt,
+                mass: p.mass,
+                fwd: fwd_body,
+                up: self.rot * Vec3::Y,
+                left: self.rot * Vec3::X,
+                all_wheels_traction: self.state.iter().all(|w| w.in_contact),
+                any_wheel_on_ground: self.state.iter().any(|w| w.in_contact),
+                ground_normal: self.ground_normal,
+                rear_both_broken: !rear.is_empty() && rear.iter().all(|&i| self.state[i].adhesion_broken),
+                all_broken: self.state.iter().all(|w| w.adhesion_broken),
+                all_adhesive: self.state.iter().all(|w| !w.adhesion_broken),
+            };
+            let mut motion = Motion { lin_vel: self.lin_vel, ang_vel: self.ang_vel, force: Vec3::ZERO, torque: Vec3::ZERO };
+            dm.state.update_steering(&dm.params, &ctx, &motion, c.steering, c.gas, speed_mph);
+            dm.state.update_drift(&dm.params, &ctx, &mut motion, &c, speed_mph);
+            self.lin_vel = motion.lin_vel;
+            self.ang_vel = motion.ang_vel;
+            drift_force = motion.force;
+            drift_torque = motion.torque;
+            self.steer_angle = dm.state.steer_angle;
+            self.drift_model = Some(dm);
+        }
+        // ---- steering (simple model, when no drift model) and gearbox --------------------
         if let Some(dt_) = self.drivetrain.clone() {
-            let target = dt_.steering.target(self.inputs.steer, self.lin_vel.length());
-            let max_step = dt_.steering.rate * dt;
-            self.steer_angle += (target - self.steer_angle).clamp(-max_step, max_step);
+            if self.drift_model.is_none() {
+                let target = dt_.steering.target(self.inputs.steer, self.lin_vel.length());
+                let max_step = dt_.steering.rate * dt;
+                self.steer_angle += (target - self.steer_angle).clamp(-max_step, max_step);
+            }
             self.update_gearbox(&dt_.engine, speed_fwd);
         }
+        // The handbrake as the tyres see it: the game's latch when the drift model is active.
+        let handbrake_on = self.drift_model.as_ref().map_or(self.inputs.handbrake, |d| d.state.handbrake);
+        let drifting = self.drift_model.as_ref().is_some_and(|d| d.state.is_drifting());
 
         // ---- pass 1: suspension --------------------------------------------------------
         struct Contact {
@@ -398,6 +458,16 @@ impl Sim {
             }
         }
 
+        {
+            let mut sum = Vec3::ZERO;
+            let mut n = 0;
+            for c in contacts.iter().flatten() {
+                sum += c.normal;
+                n += 1;
+            }
+            self.ground_normal = if n > 0 { sum.normalize_or_zero() } else { Vec3::Y };
+        }
+
         // ---- drivetrain: engine RPM from the driven wheels' spin, torque per driven wheel ----
         let driven_in_contact = (0..n_wheels).filter(|&i| self.wheels[i].driven && contacts[i].is_some()).count();
         let mut drive_torque = 0.0; // N m at each driven wheel in contact
@@ -418,7 +488,7 @@ impl Sim {
         }
         // Parked: with no driver, or no pedals pressed at walking pace, the car holds its place.
         let hold = self.drivetrain.is_none()
-            || (self.inputs.throttle < 0.02 && self.inputs.brake < 0.02 && !self.inputs.handbrake && speed_fwd.abs() < 1.5);
+            || (self.inputs.throttle < 0.02 && self.inputs.brake < 0.02 && !handbrake_on && !drifting && speed_fwd.abs() < 1.5);
 
         // ---- pass 2: tyre forces at each contact patch -------------------------------------
         for (i, c) in contacts.iter().enumerate() {
@@ -472,7 +542,7 @@ impl Sim {
             if self.wheels[i].driven {
                 omega += drive_torque * inv_i * dt;
             }
-            let locked = self.inputs.handbrake && !self.wheels[i].steered;
+            let locked = handbrake_on && !self.wheels[i].steered;
             if locked {
                 omega = 0.0;
             } else if self.inputs.brake > 0.0 {
@@ -487,7 +557,9 @@ impl Sim {
             let slip = (wheel_speed - v_long) / v_long.abs().max(1.0);
             let load = c.f;
             let mut long_f = tyre.long.coef(slip) * load * (v_long - wheel_speed).abs();
-            let mut lat_f = tyre.lat.coef(-v_lat) * load * v_lat.abs();
+            // While drifting the lateral curve peaks at a larger slip (looser rear end).
+            let lat_curve = if drifting { GripCurve { peak_slip: tyre.drift_peak_slip, ..tyre.lat } } else { tyre.lat };
+            let mut lat_f = lat_curve.coef(-v_lat) * load * v_lat.abs();
             // Friction cone: static coefficient until the limit has been broken, then dynamic.
             let mu = if self.state[i].adhesion_broken { tyre.dynamic_mu } else { tyre.static_mu };
             let cap = (mu * load).min(tyre.adhesive_limit);
@@ -523,6 +595,9 @@ impl Sim {
             self.state[i].long_force = long_f;
             self.state[i].lat_force = lat_f;
         }
+
+        force += drift_force;
+        torque += drift_torque;
 
         // ---- aerodynamic drag ------------------------------------------------------------
         let speed = self.lin_vel.length();
@@ -772,5 +847,150 @@ mod tests {
         let (yaw_hb, _, broken) = run(true);
         assert!(broken, "handbrake should push the rear tyres past their limit");
         assert!(yaw_hb > yaw_plain * 1.2, "handbrake yaw {yaw_hb} vs plain {yaw_plain}");
+    }
+
+    fn drift_car() -> Sim {
+        let mut s = driven_car();
+        s.drift_model = Some(DriftModel { state: DriftState::new(&DriftParams::placeholder()), params: DriftParams::placeholder() });
+        s
+    }
+
+    /// Accelerate a drift-enabled car to about `speed` m/s in a straight line.
+    fn at_speed(speed: f32) -> Sim {
+        let mut s = drift_car();
+        let g = flat(0.0);
+        s.inputs.throttle = 1.0;
+        for _ in 0..60 * 30 {
+            s.step(1.0 / 60.0, &g);
+            if s.forward_speed() >= speed {
+                break;
+            }
+        }
+        assert!(s.forward_speed() >= speed * 0.98, "could not reach {speed} m/s");
+        s.inputs.throttle = 0.5;
+        for _ in 0..30 {
+            s.step(1.0 / 60.0, &g);
+        }
+        s
+    }
+
+    fn slip_angle_deg(s: &Sim) -> f32 {
+        let v = s.lin_vel;
+        let (f, l) = (s.rot * Vec3::Z, s.rot * Vec3::X);
+        v.dot(l).atan2(v.dot(f)).to_degrees()
+    }
+
+    #[test]
+    fn brake_and_steer_at_speed_enters_and_sustains_a_drift() {
+        let mut s = at_speed(30.0);
+        let g = flat(0.0);
+        let mut entered_at = None;
+        let (mut max_angle, mut min_yaw): (f32, f32) = (0.0, 0.0);
+        for i in 0..60 * 3 {
+            // a driver: brake + full steer to initiate, then ease off and catch the slide
+            s.inputs = if i < 24 {
+                Inputs { throttle: 0.5, brake: 0.6, steer: 1.0, handbrake: false }
+            } else {
+                Inputs { throttle: 0.8, brake: 0.0, steer: -0.3, handbrake: false }
+            };
+            s.step(1.0 / 60.0, &g);
+            let d = s.drift_model.as_ref().unwrap();
+            if entered_at.is_none() && d.state.is_drifting() {
+                entered_at = Some(i);
+            }
+            max_angle = max_angle.max(slip_angle_deg(&s));
+            min_yaw = min_yaw.min(s.ang_vel.y);
+        }
+        let d = s.drift_model.as_ref().unwrap();
+        eprintln!(
+            "drift: entered step {entered_at:?}, dir {:?}, scale {:.2}, slip angle {:.1} deg (max {max_angle:.1}), yaw {:.2} rad/s (min {min_yaw:.2}), speed {:.1} m/s, time drifting {:.2}",
+            d.state.dir, d.state.drift_scale, slip_angle_deg(&s), s.ang_vel.y, s.lin_vel.length(), d.state.time_drifting
+        );
+        assert!(entered_at.is_some(), "never entered a drift");
+        assert!(min_yaw < -0.3, "right steering should yaw the car right: min yaw {min_yaw}");
+        assert!(max_angle > 8.0, "no slide built up: max slip angle {max_angle}");
+        assert!(max_angle < 80.0, "spun out: {max_angle}");
+        assert!((s.rot * Vec3::Y).y > 0.9, "flipped");
+        assert!(s.lin_vel.length() > 10.0, "lost all speed");
+    }
+
+    #[test]
+    fn releasing_the_controls_ends_the_drift() {
+        let mut s = at_speed(30.0);
+        let g = flat(0.0);
+        s.inputs = Inputs { throttle: 0.5, brake: 0.6, steer: 1.0, handbrake: false };
+        for _ in 0..24 {
+            s.step(1.0 / 60.0, &g);
+        }
+        assert!(s.drift_model.as_ref().unwrap().state.is_drifting());
+        // steer the other way (counter-steer) with no brake, then let go
+        s.inputs = Inputs { throttle: 0.4, brake: 0.0, steer: -0.6, handbrake: false };
+        let mut exited_after = None;
+        for i in 0..60 * 6 {
+            s.step(1.0 / 60.0, &g);
+            if exited_after.is_none() && !s.drift_model.as_ref().unwrap().state.is_drifting() {
+                exited_after = Some(i);
+            }
+        }
+        eprintln!("exit after {exited_after:?} steps; final slip angle {:.1}", slip_angle_deg(&s));
+        assert!(exited_after.is_some(), "drift never ended");
+        assert!(slip_angle_deg(&s).abs() < 40.0);
+    }
+
+    #[test]
+    fn drift_model_changes_the_slide_compared_with_tyres_alone() {
+        let run = |with_drift: bool| {
+            let mut s = at_speed(30.0);
+            if !with_drift {
+                s.drift_model = None;
+            }
+            let g = flat(0.0);
+            s.inputs = Inputs { throttle: 0.5, brake: 0.6, steer: 1.0, handbrake: false };
+            let mut max_angle: f32 = 0.0;
+            for _ in 0..90 {
+                s.step(1.0 / 60.0, &g);
+                max_angle = max_angle.max(slip_angle_deg(&s));
+            }
+            (max_angle, s.lin_vel.length())
+        };
+        let (a_drift, v_drift) = run(true);
+        let (a_plain, v_plain) = run(false);
+        eprintln!("with drift model: max slip {a_drift:.1} deg, speed {v_drift:.1}; tyres only: {a_plain:.1} deg, {v_plain:.1}");
+        assert!(a_drift > a_plain, "the drift model should create a larger slide");
+    }
+
+    #[test]
+    #[ignore]
+    fn trace_drift() {
+        let mut s = at_speed(30.0);
+        let g = flat(0.0);
+        for i in 0..60 * 4 {
+            let t = i as f32 / 60.0;
+            s.inputs = if t < 0.4 {
+                Inputs { throttle: 0.5, brake: 0.6, steer: 1.0, handbrake: false }
+            } else {
+                Inputs { throttle: 0.8, brake: 0.0, steer: std::env::var("CS").ok().and_then(|v| v.parse().ok()).unwrap_or(-0.5), handbrake: false }
+            };
+            s.step(1.0 / 60.0, &g);
+            if i % 12 == 0 {
+                let d = s.drift_model.as_ref().unwrap();
+                eprintln!(
+                    "t={:.2} dir={:?} scale={:.2} steer_reg={:.2} wheel={:.1}deg slip={:.1} yaw={:.2} speed={:.1} fwd={:.1} sideF={:.0} tdrift={:.2} broken={}{}{}{} contact={}{}{}{}",
+                    i as f32 / 60.0,
+                    d.state.dir,
+                    d.state.drift_scale,
+                    d.state.steering,
+                    s.steer_angle.to_degrees(),
+                    slip_angle_deg(&s),
+                    s.ang_vel.y,
+                    s.lin_vel.length(),
+                    s.forward_speed(),
+                    d.state.side_force_mag,
+                    d.state.time_drifting,
+                    s.state[0].adhesion_broken as u8, s.state[1].adhesion_broken as u8, s.state[2].adhesion_broken as u8, s.state[3].adhesion_broken as u8,
+                    s.state[0].in_contact as u8, s.state[1].in_contact as u8, s.state[2].in_contact as u8, s.state[3].in_contact as u8,
+                );
+            }
+        }
     }
 }

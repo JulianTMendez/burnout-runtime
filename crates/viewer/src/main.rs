@@ -182,6 +182,43 @@ fn wheel_parts(inst: &Install, vehicle: &str) -> Result<Vec<Placed>> {
         .collect())
 }
 
+fn drift_params(d: bp_vehicle::DriftHandling) -> vehicle_sim::drift::DriftParams {
+    vehicle_sim::drift::DriftParams {
+        min_speed_for_drift: d.min_speed_for_drift,
+        steering_drift_scale_factor: d.steering_drift_scale_factor,
+        counter_steering_drift_scale_factor: d.counter_steering_drift_scale_factor,
+        base_counter_steering_drift_scale_factor: d.base_counter_steering_drift_scale_factor,
+        braking_drift_scale_factor: d.braking_drift_scale_factor,
+        gas_drift_scale_factor: d.gas_drift_scale_factor,
+        time_to_cap_scale: d.time_to_cap_scale,
+        capped_scale: d.capped_scale,
+        drift_torque_fall_off: d.drift_torque_fall_off,
+        side_force_scale_cutoff: d.side_force_scale_cutoff,
+        side_force_angle_cutoff: d.side_force_angle_cutoff,
+        side_force_speed_cutoff: d.side_force_speed_cutoff,
+        side_force_peak_angle: d.side_force_peak_angle,
+        side_force_magnitude: d.side_force_magnitude,
+        natural_drift_decay: d.natural_drift_decay,
+        natural_yaw_torque: d.natural_yaw_torque,
+        natural_yaw_torque_cutoff_angle: d.natural_yaw_torque_cutoff_angle,
+        drift_sideways_damping: d.drift_sideways_damping,
+        drift_angular_damping: d.drift_angular_damping,
+        max_drift_angle: d.max_drift_angle,
+        counter_steer_torque_scale: d.counter_steer_torque_scale,
+        initial_drift_push_time: d.initial_drift_push_time,
+        max_power_slide_factor: d.max_power_slide_factor,
+        yaw_torque_curve: d.yaw_torque_curve,
+        torque_kick_from_gas_let_off: d.torque_kick_from_gas_let_off,
+        max_speed: d.max_speed,
+        low_speed_driving_speed: d.low_speed_driving_speed,
+        high_speed_angular_damping: d.high_speed_angular_damping,
+        time_for_lock: d.time_for_lock,
+        straight_reaction_bias: d.straight_reaction_bias,
+        steer_min_angle: d.steer_min_angle,
+        steer_max_angle: d.steer_max_angle,
+    }
+}
+
 fn tyre_params(t: bp_vehicle::Tyre) -> vehicle_sim::TyreParams {
     let curve = |c: bp_vehicle::GripCurve| vehicle_sim::GripCurve {
         peak_slip: c.peak_slip,
@@ -1095,6 +1132,10 @@ fn main() -> Result<()> {
                 front_tyre: h.front_tyre().map_or_else(vehicle_sim::TyreParams::placeholder_front, tyre_params),
                 rear_tyre: h.rear_tyre().map_or_else(vehicle_sim::TyreParams::placeholder_rear, tyre_params),
             });
+            if let Some(dp) = h.drift_params() {
+                let dp = drift_params(dp);
+                sim.drift_model = Some(vehicle_sim::DriftModel { state: vehicle_sim::drift::DriftState::new(&dp), params: dp });
+            }
             tracing::info!(
                 "handling: mass {} kg, engine {} Nm / {} rpm, gears {:?}, diff {}, steering {:?}",
                 h.mass, e.max_torque, e.max_rpm, e.gear_ratios, e.differential, h.steering_params()
