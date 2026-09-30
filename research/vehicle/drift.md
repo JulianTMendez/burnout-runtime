@@ -17,3 +17,17 @@ Measured behaviour (CARBB1GT, 30 m/s, flat ground, tests in `vehicle_sim`):
 - holding full steer + brake for >1 s **spins the car** (slip angle passes 45 deg, side force fades).
   Whether the original also spins is UNKNOWN; counter-steer input is needed to hold a long drift.
 - Torque/inertia and damping scales are a placeholder body inertia; NOT validated against the game.
+
+# Boost (vehicle_sim::boost)
+
+Fields (boost record, names CONFIRMED by hash): `MaxBoostSpeed` (mph), `BoostAcceleration`,
+`BoostKickAcceleration`, `BoostKickMaxStartSpeed` (mph), `BoostKickMinTime`/`MaxTime`, `BoostHeightOffset`,
+`BoostKickHeightOffset`. Units of the accelerations (m/s^2 => force = mass x value) are LIKELY.
+Behaviour (from the documented update logic): active while the button is held, speed >= 5 mph and both
+rear wheels are grounded; no force at/above `MaxBoostSpeed`. A fresh boost after a 2 s cooldown from a
+speed below `KickMaxStartSpeed` gets a kick lasting `clamp(MaxTime*(1 - v/StartSpeed)^2, MinTime, MaxTime)`
+at kick acceleration (with a wheelie limiter above 11 deg pitch); afterwards normal acceleration.
+Force acts along the forward axis at (0, height, -half length), giving a nose-up torque.
+Measured (CARBB1GT from 15 m/s, full throttle, 1.5 s): +5.2 m/s plain vs +17.6 m/s boosted.
+Not implemented: the boost meter/rules (`BoostRule`), linear drag while boosting (fields 0x30.. still unnamed),
+speed-match. Half length is taken from wheel placement + 0.5 m (placeholder).

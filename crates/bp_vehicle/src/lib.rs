@@ -433,6 +433,36 @@ impl Handling {
     }
 }
 
+/// Boost record. Speeds in mph, accelerations in m/s^2 (force = mass x acceleration), times in s.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoostHandling {
+    pub max_boost_speed: f32,
+    pub acceleration: f32,
+    pub kick_acceleration: f32,
+    pub kick_max_start_speed: f32,
+    pub kick_min_time: f32,
+    pub kick_max_time: f32,
+    pub height_offset: f32,
+    pub kick_height_offset: f32,
+}
+
+impl Handling {
+    /// Boost parameters, or None if a field is missing.
+    pub fn boost_params(&self) -> Option<BoostHandling> {
+        let d = |n: &str| self.boost.get(n);
+        Some(BoostHandling {
+            max_boost_speed: d("MaxBoostSpeed")?,
+            acceleration: d("BoostAcceleration")?,
+            kick_acceleration: d("BoostKickAcceleration")?,
+            kick_max_start_speed: d("BoostKickMaxStartSpeed")?,
+            kick_min_time: d("BoostKickMinTime")?,
+            kick_max_time: d("BoostKickMaxTime")?,
+            height_offset: d("BoostHeightOffset")?,
+            kick_height_offset: d("BoostKickHeightOffset")?,
+        })
+    }
+}
+
 /// Read a vehicle's handling from its attribute vault (resource type 0x1C in `VEH_*_AT.BIN`).
 pub fn parse_handling(vault_main: &[u8]) -> Option<Handling> {
     let v = attrib_sys::Vault::parse(vault_main).ok()?;

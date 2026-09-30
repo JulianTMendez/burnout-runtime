@@ -678,8 +678,9 @@ impl App {
                 n => n.to_string(),
             };
             {
+                let boost = if c.sim.boost_button { "BOOST  " } else { "" };
                 let drift = c.sim.drift_model.as_ref().filter(|d| d.state.is_drifting()).map_or(String::new(), |d| format!("  DRIFT {:?} scale {:.2}", d.state.dir, d.state.drift_scale));
-                format!("  {:.0} km/h  gear {g}  {:.0} rpm{drift}  (WASD drive, Space handbrake, H chase cam)", c.sim.forward_speed() * 3.6, c.sim.rpm)
+                format!("  {:.0} km/h  gear {g}  {:.0} rpm{drift}  {boost}(WASD drive, Space handbrake, Shift boost, H chase cam)", c.sim.forward_speed() * 3.6, c.sim.rpm)
             }
         });
         format!(
@@ -884,6 +885,7 @@ impl ApplicationHandler for App {
                             steer: axis(k(KeyCode::KeyA) || k(KeyCode::ArrowLeft), k(KeyCode::KeyD) || k(KeyCode::ArrowRight)),
                             handbrake: k(KeyCode::Space),
                         };
+                        car.sim.boost_button = k(KeyCode::ShiftLeft);
                     }
                     let n = car.clock.advance(Duration::from_secs_f32(dt));
                     car.step(n);
@@ -1138,6 +1140,21 @@ fn main() -> Result<()> {
             if let Some(dp) = h.drift_params() {
                 let dp = drift_params(dp);
                 sim.drift_model = Some(vehicle_sim::DriftModel { state: vehicle_sim::drift::DriftState::new(&dp), params: dp });
+            }
+            if let Some(b) = h.boost_params() {
+                let half_length = sim.wheels.iter().map(|w| w.hub.z.abs()).fold(0.0, f32::max) + 0.5;
+                let params = vehicle_sim::boost::BoostParams {
+                    max_speed_mph: b.max_boost_speed,
+                    acceleration: b.acceleration,
+                    kick_acceleration: b.kick_acceleration,
+                    kick_max_start_speed_mph: b.kick_max_start_speed,
+                    kick_min_time: b.kick_min_time,
+                    kick_max_time: b.kick_max_time,
+                    height_offset: b.height_offset,
+                    kick_height_offset: b.kick_height_offset,
+                    half_length,
+                };
+                sim.boost_model = Some(vehicle_sim::BoostModel { params, state: vehicle_sim::boost::BoostState::new() });
             }
             tracing::info!(
                 "handling: mass {} kg, engine {} Nm / {} rpm, gears {:?}, diff {}, steering {:?}",

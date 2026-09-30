@@ -12,8 +12,10 @@
 //!
 //! Coordinates: y up, x = up x forward, z forward. The body origin is the centre of mass.
 
+pub mod boost;
 pub mod drift;
 
+use boost::{BoostContext, BoostParams, BoostState};
 use drift::{DriftContext, DriftControls, DriftParams, DriftState, Motion, MPS_TO_MPH};
 use glam::{Quat, Vec3};
 
@@ -259,6 +261,13 @@ pub struct DriftModel {
     pub state: DriftState,
 }
 
+/// Boost behaviour attached to a car.
+#[derive(Debug, Clone)]
+pub struct BoostModel {
+    pub params: BoostParams,
+    pub state: BoostState,
+}
+
 #[derive(Debug, Clone)]
 pub struct Sim {
     pub params: Params,
@@ -268,6 +277,9 @@ pub struct Sim {
     /// When set, steering, the handbrake latch and drifting follow the game's drift model and
     /// replace the simple steering rate of `SteeringParams`.
     pub drift_model: Option<DriftModel>,
+    /// Boost behaviour; driven by `boost_button`.
+    pub boost_model: Option<BoostModel>,
+    pub boost_button: bool,
     /// Average ground normal under the wheels last step (world up when airborne).
     ground_normal: Vec3,
     pub inputs: Inputs,
@@ -293,6 +305,8 @@ impl Sim {
             state: vec![WheelState { length: travel, ..Default::default() }; n],
             drivetrain: None,
             drift_model: None,
+            boost_model: None,
+            boost_button: false,
             ground_normal: Vec3::Y,
             inputs: Inputs::default(),
             gear: 1,
@@ -594,6 +608,32 @@ impl Sim {
             torque += r_long.cross(f_l) + r_lat.cross(f_c);
             self.state[i].long_force = long_f;
             self.state[i].lat_force = lat_f;
+        }
+
+        // ---- boost -----------------------------------------------------------------------
+        if let Some(mut bm) = self.boost_model.take() {
+            let rear: Vec<usize> = (0..n_wheels).filter(|&i| !self.wheels[i].steered).collect();
+            let rear_ok = !rear.is_empty() && rear.iter().all(|&i| self.state[i].in_contact);
+            let ctx = BoostContext {
+                dt,
+                mass: p.mass,
+                speed_mph: speed_fwd * MPS_TO_MPH,
+                rot_fwd: fwd_body,
+                rot_up: self.rot * Vec3::Y,
+                rot_right: self.rot * -Vec3::X,
+                rear_wheels_on_ground: rear_ok,
+                rear_left_on_ground: rear.first().is_some_and(|&i| self.state[i].in_contact),
+                all_wheels_traction: self.state.iter().all(|w| w.in_contact),
+                ground_normal: self.ground_normal,
+                ang_vel: self.ang_vel,
+            };
+            let rot = self.rot;
+            let hl = bm.params.half_length;
+            let out = bm.state.update(&bm.params, &ctx, self.boost_button, |h| rot * Vec3::new(0.0, h, -hl));
+            self.ang_vel = out.ang_vel;
+            force += out.force;
+            torque += out.arm.cross(out.force);
+            self.boost_model = Some(bm);
         }
 
         force += drift_force;
@@ -992,5 +1032,82 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn boost_params() -> BoostParams {
+        BoostParams {
+            max_speed_mph: 185.0,
+            acceleration: 5.0,
+            kick_acceleration: 15.0,
+            kick_max_start_speed_mph: 100.0,
+            kick_min_time: 0.75,
+            kick_max_time: 1.0,
+            height_offset: 0.0,
+            kick_height_offset: 0.0,
+            half_length: 2.0,
+        }
+    }
+
+    fn run_boost(boost: bool, secs: f32) -> (f32, f32) {
+        let mut s = at_speed(15.0);
+        s.boost_model = Some(BoostModel { params: boost_params(), state: BoostState::new() });
+        s.boost_button = boost;
+        s.inputs = Inputs { throttle: 1.0, brake: 0.0, steer: 0.0, handbrake: false };
+        let g = flat(0.0);
+        let v0 = s.forward_speed();
+        for _ in 0..(secs * 60.0) as usize {
+            s.step(1.0 / 60.0, &g);
+        }
+        (s.forward_speed() - v0, s.forward_speed())
+    }
+
+    #[test]
+    fn boost_adds_speed_and_kicks_from_low_speed() {
+        let (plain, _) = run_boost(false, 1.5);
+        let (boosted, _) = run_boost(true, 1.5);
+        eprintln!("1.5 s gain: plain {plain:.2} m/s, boosted {boosted:.2} m/s");
+        assert!(boosted > plain + 5.0, "boost added too little: {plain} vs {boosted}");
+    }
+
+    #[test]
+    fn boost_stops_at_max_boost_speed_and_needs_the_button() {
+        let mut s = at_speed(15.0);
+        let mut p = boost_params();
+        p.max_speed_mph = 60.0;
+        s.boost_model = Some(BoostModel { params: p, state: BoostState::new() });
+        s.boost_button = true;
+        // no throttle: only the boost pushes, so the cap is the only thing holding the speed
+        s.inputs = Inputs { throttle: 0.0, brake: 0.0, steer: 0.0, handbrake: false };
+        let g = flat(0.0);
+        for _ in 0..60 * 12 {
+            s.step(1.0 / 60.0, &g);
+        }
+        let mph = s.forward_speed() * MPS_TO_MPH;
+        assert!(mph > 50.0 && mph < 70.0, "boost did not hold the cap: {mph} mph"); assert!(mph < 70.0, "boost pushed far past the cap: {mph} mph");
+        assert!(s.boost_model.as_ref().unwrap().state.time_boosting > 5.0);
+        s.boost_button = false;
+        s.step(1.0 / 60.0, &g);
+        assert_eq!(s.boost_model.as_ref().unwrap().state.time_boosting, 0.0);
+    }
+
+    #[test]
+    fn kick_has_a_cooldown() {
+        let mut st = BoostState::new();
+        let p = boost_params();
+        let c = |dt| BoostContext {
+            dt, mass: 1000.0, speed_mph: 20.0, rot_fwd: Vec3::Z, rot_up: Vec3::Y, rot_right: -Vec3::X,
+            rear_wheels_on_ground: true, rear_left_on_ground: true, all_wheels_traction: true,
+            ground_normal: Vec3::Y, ang_vel: Vec3::ZERO,
+        };
+        let arm = |h| Vec3::new(0.0, h, -2.0);
+        let o = st.update(&p, &c(1.0 / 60.0), true, arm);
+        assert!(st.in_kick && (o.force.z - 15_000.0).abs() < 1.0);
+        for _ in 0..120 { st.update(&p, &c(1.0 / 60.0), true, arm); }
+        assert!(!st.in_kick, "still kicking after the kick window");
+        st.update(&p, &c(0.5), false, arm);
+        st.update(&p, &c(1.0), false, arm);
+        st.update(&p, &c(0.6), false, arm);
+        st.update(&p, &c(1.0 / 60.0), true, arm);
+        assert!(st.in_kick, "kick should re-arm after the cooldown");
     }
 }
