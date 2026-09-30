@@ -1,0 +1,4 @@
+[package]
+name = "bp_vehicle"
+version.workspace = true
+edition.workspace = true

@@ -38,6 +38,9 @@ struct Cli {
     vehicle: String,
     #[arg(long, default_value_t = 0)]
     lod: usize,
+    /// Do not add the wheels
+    #[arg(long)]
+    no_wheels: bool,
     /// Render one frame offscreen to this PNG and exit
     #[arg(long)]
     screenshot: Option<PathBuf>,
@@ -59,7 +62,7 @@ struct Built {
     untextured_meshes: usize,
 }
 
-fn build(inst: &Install, vehicle: &str, lod: usize) -> Result<Built> {
+fn build(inst: &Install, vehicle: &str, lod: usize, wheels: bool) -> Result<Built> {
     let file = inst
         .file_index(&format!("VEHICLES/{vehicle}"))
         .with_context(|| format!("VEHICLES/{vehicle} not found in the install"))?;
@@ -75,58 +78,116 @@ fn build(inst: &Install, vehicle: &str, lod: usize) -> Result<Built> {
         skipped_meshes: 0,
         untextured_meshes: 0,
     };
-    let descriptor_of = |id: u64| {
-        let l = inst.load(id, Some(file)).ok().filter(|l| l.type_id == TYPE_VDESC)?;
-        VertexDescriptor::parse(&l.main).ok()
+    let mut cx = Acc {
+        material_cache: HashMap::new(),
+        lo: Vec3::splat(f32::MAX),
+        hi: Vec3::splat(f32::MIN),
     };
-    let mut material_cache: HashMap<u64, [Option<u64>; SLOTS]> = HashMap::new();
-    let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
-
     for part in &spec.parts {
-        let Ok(model_res) = inst.load(part.model, Some(file)) else { continue };
-        if model_res.type_id != TYPE_MODEL {
-            continue;
-        }
-        let model = Model::parse(&model_res.main, &model_res.imports)?;
-        let Some(&rid) = model.lods.get(lod).or(model.lods.last()) else { continue };
-        let rres = inst.load(rid, Some(file))?;
-        let rend = Renderable::parse(&rres.main, &rres.gfx, &rres.imports)?;
-        let m = glam::Mat4::from_cols_array(&part.matrix);
-        for mesh in &rend.meshes {
-            let Some(dm) = bp_model::decode_mesh(&rend, mesh, descriptor_of) else {
-                b.skipped_meshes += 1;
-                continue;
-            };
-            let vertices: Vec<Vertex> = dm
-                .positions
-                .iter()
-                .zip(&dm.normals)
-                .zip(&dm.uvs)
-                .map(|((p, n), uv)| {
-                    // Our 16 floats are row-major with row-vector convention (v * A); reading them as glam columns yields A^T, the column-form transform.
-                    let pos = m.transform_point3(Vec3::from(*p));
-                    let nrm = m.transform_vector3(Vec3::from(*n)).normalize_or_zero();
-                    lo = lo.min(pos);
-                    hi = hi.max(pos);
-                    Vertex { pos: pos.to_array(), nrm: nrm.to_array(), uv: *uv }
-                })
-                .collect();
-            let slots = match mesh.material {
-                Some(mid) => *material_cache.entry(mid).or_insert_with(|| resolve_slots(inst, file, mid, &mut b.textures)),
-                None => [None; SLOTS],
-            };
-            if slots.iter().all(Option::is_none) {
-                b.untextured_meshes += 1;
-            }
-            b.meshes.push(MeshData { vertices, indices: dm.indices, slots });
+        // Our 16 floats are row-major with row-vector convention (v * A); reading them as
+        // glam columns yields A^T, which is the column-form transform.
+        add_model(&mut b, &mut cx, inst, file, part.model, Mat4::from_cols_array(&part.matrix), lod)?;
+    }
+    tracing::info!("body bounds min {:?} max {:?}", cx.lo, cx.hi);
+    if wheels {
+        match add_wheels(&mut b, &mut cx, inst, file, vehicle, lod) {
+            Ok(n) => tracing::info!("added {n} wheels"),
+            Err(e) => tracing::warn!("wheels not added: {e:#}"),
         }
     }
+    let (lo, hi) = (cx.lo, cx.hi);
     if b.meshes.is_empty() {
         bail!("nothing to draw");
     }
     b.center = (lo + hi) * 0.5;
     b.radius = ((hi - lo).length() * 0.5).max(0.1);
     Ok(b)
+}
+
+/// Running state while accumulating parts.
+struct Acc {
+    material_cache: HashMap<u64, [Option<u64>; SLOTS]>,
+    lo: Vec3,
+    hi: Vec3,
+}
+
+/// Add LOD `lod` of one model (resources resolved preferring bundle `file`),
+/// transformed by `m`.
+fn add_model(b: &mut Built, cx: &mut Acc, inst: &Install, file: u32, model_id: u64, m: Mat4, lod: usize) -> Result<bool> {
+    let Ok(model_res) = inst.load(model_id, Some(file)) else { return Ok(false) };
+    if model_res.type_id != TYPE_MODEL {
+        return Ok(false);
+    }
+    let descriptor_of = |id: u64| {
+        let l = inst.load(id, Some(file)).ok().filter(|l| l.type_id == TYPE_VDESC)?;
+        VertexDescriptor::parse(&l.main).ok()
+    };
+    let model = Model::parse(&model_res.main, &model_res.imports)?;
+    let Some(&rid) = model.lods.get(lod).or(model.lods.last()) else { return Ok(false) };
+    let rres = inst.load(rid, Some(file))?;
+    let rend = Renderable::parse(&rres.main, &rres.gfx, &rres.imports)?;
+    for mesh in &rend.meshes {
+        let Some(dm) = bp_model::decode_mesh(&rend, mesh, descriptor_of) else {
+            b.skipped_meshes += 1;
+            continue;
+        };
+        let vertices: Vec<Vertex> = dm
+            .positions
+            .iter()
+            .zip(&dm.normals)
+            .zip(&dm.uvs)
+            .map(|((p, n), uv)| {
+                let pos = m.transform_point3(Vec3::from(*p));
+                let nrm = m.transform_vector3(Vec3::from(*n)).normalize_or_zero();
+                cx.lo = cx.lo.min(pos);
+                cx.hi = cx.hi.max(pos);
+                Vertex { pos: pos.to_array(), nrm: nrm.to_array(), uv: *uv }
+            })
+            .collect();
+        let slots = match mesh.material {
+            Some(mid) => *cx.material_cache.entry(mid).or_insert_with(|| resolve_slots(inst, file, mid, &mut b.textures)),
+            None => [None; SLOTS],
+        };
+        if slots.iter().all(Option::is_none) {
+            b.untextured_meshes += 1;
+        }
+        b.meshes.push(MeshData { vertices, indices: dm.indices, slots });
+    }
+    Ok(true)
+}
+
+/// Place the vehicle's wheel model at its four hub positions.
+/// Wheel choice comes from the vehicle list; positions from the attribute block.
+fn add_wheels(b: &mut Built, cx: &mut Acc, inst: &Install, file: u32, vehicle: &str, lod: usize) -> Result<usize> {
+    let id = vehicle.strip_prefix("VEH_").and_then(|v| v.strip_suffix("_GR.BIN")).context("unexpected vehicle file name")?;
+    let list_file = inst.file_index("VEHICLES/VEHICLELIST.BUNDLE").context("VEHICLELIST.BUNDLE missing")?;
+    let list_id = *inst.ids_of_type(list_file, 0x10005)?.first().context("no vehicle list")?;
+    let entries = bp_vehicle::parse_vehicle_list(&inst.load(list_id, Some(list_file))?.main);
+    let entry = entries.iter().find(|e| e.id == id).with_context(|| format!("{id} not in the vehicle list"))?;
+    let wheel_name = bp_vehicle::wheel_file_name(&entry.wheel).with_context(|| format!("cannot map wheel {:?}", entry.wheel))?;
+    let wfile = inst.file_index(&format!("WHEELS/{wheel_name}")).with_context(|| format!("WHEELS/{wheel_name} missing"))?;
+    tracing::info!("wheel {:?} -> {wheel_name}", entry.wheel);
+
+    let at_file = inst.file_index(&format!("VEHICLES/VEH_{id}_AT.BIN")).context("attribute file missing")?;
+    let at_id = *inst.ids_of_type(at_file, 0x1001c)?.first().context("no attribute block")?;
+    let placements = bp_vehicle::wheel_placements(&inst.load(at_id, Some(at_file))?.main).context("wheel placements implausible")?;
+
+    let model = *inst.ids_of_type(wfile, TYPE_MODEL)?.first().context("no model in wheel bundle")?;
+    let _ = file;
+    let mut n = 0;
+    for w in placements {
+        let p = w.position;
+        // The wheel model is authored for one side; the other side is turned around Y.
+        let flip = if p[0] < 0.0 { Mat4::from_rotation_y(std::f32::consts::PI) } else { Mat4::IDENTITY };
+        // AT hub y is relative to the physics origin (~0.76 m above the model's ground plane on
+        // this car, differing per car), so instead rest the tyre on the ground: hub y = radius.
+        let hub = Vec3::new(p[0], w.scale[1] * 0.5, p[2]);
+        let m = Mat4::from_translation(hub) * flip * Mat4::from_scale(Vec3::from(w.scale));
+        if add_model(b, cx, inst, wfile, model, m, lod)? {
+            n += 1;
+        }
+    }
+    Ok(n)
 }
 
 /// material -> texture states (sampler order) -> textures, decoded to RGBA8.
@@ -209,7 +270,7 @@ impl App {
     }
 
     fn rebuild(&mut self) {
-        match build(&self.inst, &self.cli.vehicle, self.lod) {
+        match build(&self.inst, &self.cli.vehicle, self.lod, !self.cli.no_wheels) {
             Ok(b) => {
                 self.built = b;
                 if let Some(r) = &self.renderer {
@@ -341,7 +402,7 @@ fn main() -> Result<()> {
     let _log = platform::logging::init(std::path::Path::new("logs"), "bp_viewer");
     let root = install::detect(cli.game_dir.as_deref()).context("no Burnout Paradise install found (use --game-dir)")?;
     let inst = Install::open(&root)?;
-    let built = build(&inst, &cli.vehicle, cli.lod)?;
+    let built = build(&inst, &cli.vehicle, cli.lod, !cli.no_wheels)?;
     tracing::info!(
         "{} meshes, {} textures, {} meshes skipped (unresolved layout), {} without textures",
         built.meshes.len(),

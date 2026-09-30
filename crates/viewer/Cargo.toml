@@ -21,3 +21,4 @@ clap.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 png.workspace = true
+bp_vehicle.workspace = true

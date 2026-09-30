@@ -11,6 +11,7 @@ Confidence: CONFIRMED (validated on real data) / STRONG / LIKELY / UNKNOWN.
 | Texture (type 0x00): header, BC1/BC3/BGRA8, cube flag | STRONG | `formats/texture.md` |
 | Renderable / Model / VertexDescriptor | STRONG structure, vertex stride rule UNKNOWN (heuristic) | `formats/model.md` |
 | Material / TextureState import structure | STRONG; slot meaning and constants UNKNOWN | `formats/material.md` |
+| Vehicle ids, vehicle list, wheels | STRONG (ids, wheel names), LIKELY (placement) | `formats/vehicle.md` |
 | Mip padding rule, vertex/index layouts, material params, world placement, collision, vehicle attributes | UNKNOWN | blocks located, contents not decoded |
 
 Reference sources to consult (priority per brief): PC executable; existing community BundleV2 tools (Bundle Manager); public Burnout modding docs; runtime observation. Record evidence per item in `research/<area>/`.
