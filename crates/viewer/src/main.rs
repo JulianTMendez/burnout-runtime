@@ -104,6 +104,9 @@ struct Cli {
     /// Start with baked vertex colours off (toggle with V)
     #[arg(long)]
     no_vertex_colors: bool,
+    /// Use the older placeholder car physics instead of the faithful port
+    #[arg(long)]
+    legacy_physics: bool,
     /// Disable the slow-motion crash replay camera (toggle with X)
     #[arg(long)]
     no_crash_cam: bool,
@@ -250,6 +253,115 @@ fn tyre_params(t: bp_vehicle::Tyre) -> vehicle_sim::TyreParams {
     }
 }
 
+/// Build the faithful car from the vehicle's own data (handling vault + deformation spec). Falls
+/// back to placeholder values when the handling data is unavailable.
+fn faithful_car(inst: &Install, vehicle: &str, handling: Option<&bp_vehicle::Handling>, placements: &[bp_vehicle::WheelPlacement; 4]) -> Result<vehicle_sim::car::Car> {
+    use vehicle_sim::{car, engine, suspension};
+    let id = vehicle.strip_prefix("VEH_").and_then(|v| v.strip_suffix("_GR.BIN")).context("unexpected vehicle file name")?;
+    let at_file = inst.file_index(&format!("VEHICLES/VEH_{id}_AT.BIN")).context("attribute file missing")?;
+    let at_id = *inst.ids_of_type(at_file, 0x1001c)?.first().context("no attribute block")?;
+    let spec = bp_deform::DeformationSpec::parse(&inst.load(at_id, Some(at_file))?.main).context("deformation spec")?;
+    let positions = [0, 1, 2, 3].map(|i| Vec3::from(placements[i].position));
+    let radii = [0, 1, 2, 3].map(|i| placements[i].scale[1] * 0.5);
+    let half = Vec3::from(spec.handling_body_dimensions);
+    let com = Vec3::from(spec.com_offset);
+
+    let (susp, eng, attribs, front, rear) = match handling {
+        Some(h) => {
+            let s = |n: &str, d: f32| h.suspension.get(n).unwrap_or(d);
+            let susp = suspension::SuspensionAttribs {
+                rest_displacement: s("SpringLength", 0.1),
+                damping: s("Dampening", 3.5),
+                upward_movement: s("UpwardMovement", 0.0725),
+                downward_movement: s("DownwardMovement", 0.125),
+                front_height: s("FrontHeight", 0.0),
+                rear_height: s("RearHeight", 0.0),
+                in_air_damping: s("InAirDamping", 30.0),
+                max_pitch_damping_on_landing: s("MaxPitchDampingOnLanding", 0.6),
+                max_roll_damping_on_landing: s("MaxRollDampingOnLanding", 1.0),
+                max_vert_velocity_damping_on_landing: s("MaxVertVelocityDampingOnLanding", 0.1),
+                time_to_damp_after_landing: s("TimeToDampAfterLanding", 0.1),
+                traction_line_length: h.base.get("TractionLineLength").unwrap_or(0.2),
+                body_mass: h.mass,
+                weight_transfer_decay: [h.bodyroll.get("WeightTransferDecayX").unwrap_or(0.6), h.bodyroll.get("WeightTransferDecayZ").unwrap_or(0.8)],
+                factor_of_weight: [h.bodyroll.get("FactorOfWeightX").unwrap_or(0.15), h.bodyroll.get("FactorOfWeightZ").unwrap_or(0.1)],
+            };
+            let e = &h.engine;
+            let eng = engine::EngineAttribs {
+                gear_ratios: e.gear_ratios,
+                gear_up_rpm: e.gear_up_rpm,
+                torque_scales: e.torque_scales,
+                transmission_efficiency: e.transmission_efficiency,
+                torque_fall_off_rpm: e.torque_fall_off_rpm,
+                max_torque: e.max_torque,
+                max_rpm: e.max_rpm,
+                gear_change_time: e.gear_change_time,
+                fly_wheel_inertia: e.fly_wheel_inertia,
+                fly_wheel_friction: e.fly_wheel_friction,
+                low_end_torque_factor: e.low_end_torque_factor,
+                differential: e.differential,
+            };
+            let b = |n: &str, d: f32| h.base.get(n).unwrap_or(d);
+            let curve = h.base.vec3("BrakeScaleToFactor").unwrap_or([5.0, 3.0, 5.0]);
+            let attribs = car::CarAttribs {
+                max_speed_mph: b("MaxSpeed", 170.0),
+                down_force: b("DownForce", 17.0),
+                down_force_lift_co: h.drift.get("WheelSlip").unwrap_or(0.25),
+                linear_drag: b("LinearDrag", 0.1),
+                magic_brake_turning: b("MagicBrakeFactorTurning", 1.0),
+                magic_brake_straight: b("MagicBrakeFactorStraightLine", 1.0),
+                brake_curve: curve,
+                time_for_full_brake_recip: 1.0 / b("TimeForFullBrake", 4.0),
+                low_speed_tyre_friction_tc: b("LowSpeedTyreFrictionTractionControl", 13.0),
+                low_speed_throttle_tc: b("LowSpeedThrottleTractionControl", 13.0),
+                power_to_front: b("PowerToFront", 0.0),
+                power_to_rear: b("PowerToRear", 1.0),
+                yaw_damping_roll_take_off: b("RollDampingOnTakeOff", 0.0025),
+                wheel_long_force_height: h.bodyroll.get("WheelLongForceHeightOffset").unwrap_or(-0.2),
+                wheel_lat_force_height: h.bodyroll.get("WheelLatForceHeightOffset").unwrap_or(-0.055),
+                min_speed_for_drift_mph: h.drift.get("MinSpeedForDrift").unwrap_or(40.0),
+            };
+            let front = h.front_tyre().map_or_else(vehicle_sim::TyreParams::placeholder_front, tyre_params);
+            let rear = h.rear_tyre().map_or_else(vehicle_sim::TyreParams::placeholder_rear, tyre_params);
+            (susp, eng, attribs, front, rear)
+        }
+        None => (suspension::SuspensionAttribs::placeholder(), engine::EngineAttribs::placeholder(), car::CarAttribs::placeholder(), vehicle_sim::TyreParams::placeholder_front(), vehicle_sim::TyreParams::placeholder_rear()),
+    };
+    let mut c = car::Car::new(susp, positions, radii, half, com, Vec3::ZERO, eng, attribs, front, rear);
+    if let Some(h) = handling {
+        if let Some(sp) = h.steering_params() {
+            c.steering_params = vehicle_sim::SteeringParams {
+                max_angle: sp.max_angle.to_radians(),
+                min_angle: sp.min_angle.to_radians(),
+                speed_for_max: sp.speed_for_max_angle * 0.44704,
+                speed_for_min: sp.speed_for_min_angle * 0.44704,
+                rate: 5.0,
+            };
+        }
+        if let Some(dp) = h.drift_params() {
+            let dp = drift_params(dp);
+            let st = vehicle_sim::drift::DriftState::new(&dp);
+            c.drift = Some((dp, st));
+        }
+        if let Some(b) = h.boost_params() {
+            let half_length = positions.iter().map(|p| p.z.abs()).fold(0.0, f32::max) + 0.5;
+            let params = vehicle_sim::boost::BoostParams {
+                max_speed_mph: b.max_boost_speed,
+                acceleration: b.acceleration,
+                kick_acceleration: b.kick_acceleration,
+                kick_max_start_speed_mph: b.kick_max_start_speed,
+                kick_min_time: b.kick_min_time,
+                kick_max_time: b.kick_max_time,
+                height_offset: b.height_offset,
+                kick_height_offset: b.kick_height_offset,
+                half_length,
+            };
+            c.boost = Some((params, vehicle_sim::boost::BoostState::new()));
+        }
+    }
+    Ok(c)
+}
+
 /// The vehicle's handling data from its attribute vault (`VEH_<id>_AT.BIN`, resource type 0x1C).
 fn load_handling(inst: &Install, vehicle: &str) -> Result<bp_vehicle::Handling> {
     let id = vehicle.strip_prefix("VEH_").and_then(|v| v.strip_suffix("_GR.BIN")).context("unexpected vehicle file name")?;
@@ -264,7 +376,7 @@ struct DropCar {
     wheel_model: u64,
     wheel_file: u32,
     placements: [bp_vehicle::WheelPlacement; 4],
-    sim: vehicle_sim::Sim,
+    sim: vehicle_sim::any_car::AnyCar,
     /// Centre of mass height above the model origin (ground contact plane) at rest.
     com_h: f32,
     ground: CollisionWorld,
@@ -281,13 +393,14 @@ impl DropCar {
         for _ in 0..n {
             sim.step(1.0 / SIM_HZ as f32, &g);
             if trace.len() < 200_000 {
-                let (p, q, v, w) = (sim.pos, sim.rot, sim.lin_vel, sim.ang_vel);
+                let (p, q, v, w) = (sim.pos(), sim.rot(), sim.lin_vel(), sim.ang_vel());
+                let (hits, crashed) = sim.crash_counts();
                 trace.push(format!(
                     "{},{:.5},{:.5},{:.5},{:.6},{:.6},{:.6},{:.6},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{:.4},{:.4},{:.4},{:.4},{:.4},{},{:.1},{:.4},{},{}",
-                    sim.steps, p.x, p.y, p.z, q.x, q.y, q.z, q.w, v.x, v.y, v.z, w.x, w.y, w.z,
-                    sim.state[0].compression, sim.state[1].compression, sim.state[2].compression, sim.state[3].compression,
-                    sim.forward_speed(), sim.gear, sim.rpm, sim.steer_angle,
-                    sim.crash_model.as_ref().map_or(0, |m| m.impact_count), sim.crash_model.as_ref().is_some_and(|m| m.crashed) as u8
+                    sim.steps(), p.x, p.y, p.z, q.x, q.y, q.z, q.w, v.x, v.y, v.z, w.x, w.y, w.z,
+                    sim.wheel_compression(0), sim.wheel_compression(1), sim.wheel_compression(2), sim.wheel_compression(3),
+                    sim.forward_speed(), sim.gear(), sim.rpm(), sim.steer_angle(),
+                    hits, crashed as u8
                 ));
             }
         }
@@ -296,7 +409,7 @@ impl DropCar {
     /// Model-to-world matrices of everything the car is made of right now.
     fn placed(&self) -> Vec<Placed> {
         let sim = &self.sim;
-        let world = Mat4::from_rotation_translation(sim.rot, sim.pos) * Mat4::from_translation(Vec3::new(0.0, -self.com_h, 0.0));
+        let world = Mat4::from_rotation_translation(sim.rot(), sim.pos()) * Mat4::from_translation(Vec3::new(0.0, -self.com_h, 0.0));
         let mut out: Vec<Placed> = self.body.iter().map(|p| Placed { model: p.model, file: p.file, matrix: world * p.matrix }).collect();
         for (i, w) in self.placements.iter().enumerate() {
             let hub = sim.hub_now(i) + Vec3::Y * self.com_h;
@@ -814,15 +927,17 @@ impl App {
         let (inst, draws) = self.scene.as_ref().map_or((0, 0), |s| (s.last_instances, s.last_draws));
         let what = if self.cli.world { "world".to_string() } else { self.cli.vehicle.clone() };
         let telemetry = self.drop.as_ref().map_or(String::new(), |c| {
-            let g = match c.sim.gear {
+            let g = match c.sim.gear() {
                 0 => "R".to_string(),
                 n => n.to_string(),
             };
             {
-                let boost = if c.sim.boost_button { "BOOST  " } else { "" };
-                let crash = c.sim.crash_model.as_ref().map_or(String::new(), |m| format!("{}{} hits  ", if m.crashed { "CRASHED  " } else { "" }, m.impact_count));
-                let drift = c.sim.drift_model.as_ref().filter(|d| d.state.is_drifting()).map_or(String::new(), |d| format!("  DRIFT {:?} scale {:.2}", d.state.dir, d.state.drift_scale));
-                format!("  {:.0} km/h  gear {g}  {:.0} rpm{drift}  {boost}{crash}(WASD drive, Space handbrake, Shift boost, H chase cam, X crash cam)", c.sim.forward_speed() * 3.6, c.sim.rpm)
+                let boost = if c.sim.boost_pressed() { "BOOST  " } else { "" };
+                let (hits, crashed) = c.sim.crash_counts();
+                let crash = format!("{}{} hits  ", if crashed { "CRASHED  " } else { "" }, hits);
+                let drift = c.sim.drift_info().map_or(String::new(), |(d, sc)| format!("  DRIFT {d} scale {sc:.2}"));
+                let kind = if c.sim.is_faithful() { "" } else { "[legacy physics]  " };
+                format!("  {:.0} km/h  gear {g}  {:.0} rpm{drift}  {boost}{crash}{kind}(WASD drive, Space handbrake, Shift boost, H chase cam, X crash cam)", c.sim.forward_speed() * 3.6, c.sim.rpm())
             }
         });
         format!(
@@ -876,7 +991,7 @@ impl ApplicationHandler for App {
         if let Some(car) = &mut self.drop {
             if self.cli.sim_steps > 0 {
                 car.step(self.cli.sim_steps);
-                self.orbit.center = car.sim.pos;
+                self.orbit.center = car.sim.pos();
             }
         }
         if let Some(path) = self.cli.screenshot.clone() {
@@ -1029,30 +1144,28 @@ impl ApplicationHandler for App {
                     if self.cli.screenshot.is_none() {
                         let k = |c: KeyCode| self.keys.contains(&c);
                         let axis = |neg: bool, pos: bool| pos as i32 as f32 - neg as i32 as f32;
-                        car.sim.inputs = vehicle_sim::Inputs {
+                        car.sim.set_input(vehicle_sim::any_car::DriverInput {
                             throttle: (k(KeyCode::KeyW) || k(KeyCode::ArrowUp)) as u32 as f32,
                             brake: (k(KeyCode::KeyS) || k(KeyCode::ArrowDown)) as u32 as f32,
                             steer: axis(k(KeyCode::KeyA) || k(KeyCode::ArrowLeft), k(KeyCode::KeyD) || k(KeyCode::ArrowRight)),
                             handbrake: k(KeyCode::Space),
-                        };
-                        car.sim.boost_button = k(KeyCode::ShiftLeft);
+                            boost: k(KeyCode::ShiftLeft),
+                        });
                     }
                     // crash replay: slow the simulation and take over the camera
                     let scale = self.crash_cam.as_ref().map_or(1.0, |c| crash_time_scale(c.t));
                     let n = car.clock.advance(Duration::from_secs_f32(dt * scale));
                     car.step(n);
                     if self.crash_cam_enabled && self.crash_cam.is_none() {
-                        if let Some(cm) = car.sim.crash_model.as_mut() {
-                            if cm.crashed {
-                                if let Some(imp) = cm.last_impact {
-                                    self.crash_cam = Some(crash_cam_start(imp.normal, imp.step));
-                                    tracing::info!("crash at {:.1} m/s: replay camera", imp.closing_speed);
-                                }
+                        if car.sim.crash_counts().1 {
+                            if let Some(imp) = car.sim.last_impact() {
+                                self.crash_cam = Some(crash_cam_start(imp.normal, imp.step));
+                                tracing::info!("crash at {:.1} m/s: replay camera", imp.closing_speed);
                             }
-                            cm.crashed = false; // re-arm for the next crash
                         }
+                        car.sim.clear_crashed(); // re-arm for the next crash
                     }
-                    self.orbit.center = car.sim.pos + Vec3::Y * 0.8;
+                    self.orbit.center = car.sim.pos() + Vec3::Y * 0.8;
                     if let Some(cc) = &mut self.crash_cam {
                         cc.t += dt;
                         let (yaw, pitch, dist) = crash_cam_pose(cc);
@@ -1066,7 +1179,7 @@ impl ApplicationHandler for App {
                         }
                     } else if self.chase && self.fly.is_none() {
                         // Follow behind the car: camera direction (from car to eye) is opposite the heading.
-                        let fwd = car.sim.rot * Vec3::Z;
+                        let fwd = car.sim.rot() * Vec3::Z;
                         let want = fwd.x.atan2(fwd.z).to_degrees() + 180.0;
                         let diff = (want - self.orbit.yaw + 540.0).rem_euclid(360.0) - 180.0;
                         self.orbit.yaw += diff * (3.0 * dt).min(1.0);
@@ -1370,29 +1483,41 @@ fn main() -> Result<()> {
                 h.mass, e.max_torque, e.max_rpm, e.gear_ratios, e.differential, h.steering_params()
             );
         }
-        if cli.screenshot.is_some() || cli.dump_vehicle.is_some() {
-            sim.inputs = vehicle_sim::Inputs { throttle: cli.auto_throttle, brake: cli.auto_brake, steer: cli.auto_steer, handbrake: false };
+        let auto_input = vehicle_sim::any_car::DriverInput { throttle: cli.auto_throttle, brake: cli.auto_brake, steer: cli.auto_steer, handbrake: false, boost: false };
+        let use_auto = cli.screenshot.is_some() || cli.dump_vehicle.is_some();
+        let mut sim = if cli.legacy_physics {
+            vehicle_sim::any_car::AnyCar::Legacy(Box::new(sim))
+        } else {
+            let car = faithful_car(inst, &cli.vehicle, handling.as_ref().ok(), &placements)?;
+            vehicle_sim::any_car::AnyCar::Faithful(Box::new(car))
+        };
+        if use_auto {
+            sim.set_input(auto_input);
         }
         let com_h = sim.rest_com_height();
         {
+            let hubs: Vec<Vec3> = placements.iter().map(|w| Vec3::from(w.position)).collect();
             // Body box from the wheel layout: track + tyre width, wheelbase + overhangs, a
             // chassis bottom 0.3 m above the road and a roof about 1.3 m above it (placeholders).
-            let half_w = sim.wheels.iter().map(|w| w.hub.x.abs()).fold(0.0, f32::max) + 0.15;
-            let half_l = sim.wheels.iter().map(|w| w.hub.z.abs()).fold(0.0, f32::max) + 0.75;
+            let half_w = hubs.iter().map(|h| h.x.abs()).fold(0.0, f32::max) + 0.15;
+            let half_l = hubs.iter().map(|h| h.z.abs()).fold(0.0, f32::max) + 0.75;
             let shape = vehicle_sim::crash::BodyShape {
                 lo: Vec3::new(-half_w, 0.3 - com_h, -half_l),
                 hi: Vec3::new(half_w, 1.3 - com_h, half_l),
             };
             let crash_speed = handling.as_ref().ok().and_then(|h| h.crash_speed_mph()).map(|mph| mph * 0.44704);
-            sim.crash_model = Some(vehicle_sim::crash::CrashModel::new(
+            let model = vehicle_sim::crash::CrashModel::new(
                 shape,
                 vehicle_sim::crash::CrashParams { crash_speed_mps: crash_speed, ..vehicle_sim::crash::CrashParams::placeholder() },
-            ));
+            );
+            match &mut sim {
+                vehicle_sim::any_car::AnyCar::Legacy(s) => s.crash_model = Some(model),
+                vehicle_sim::any_car::AnyCar::Faithful(c) => c.crash_model = Some(model),
+            }
         }
-        sim.pos = Vec3::new(x, hit.point[1] + com_h + cli.drop_height, z);
-        sim.rot = glam::Quat::from_rotation_y(cli.car_heading.to_radians());
+        sim.set_pose(Vec3::new(x, hit.point[1] + com_h + cli.drop_height, z), glam::Quat::from_rotation_y(cli.car_heading.to_radians()));
         tracing::info!("car dropped from {:.1} m above the road, rest CoM height {com_h:.3} m", cli.drop_height);
-        orbit.center = sim.pos;
+        orbit.center = sim.pos();
         orbit.dist = 9.0;
         orbit.near = 0.3;
         orbit.far = cli.draw_distance * 2.0 + 200.0;
@@ -1478,7 +1603,7 @@ fn main() -> Result<()> {
             out.push('\n');
         }
         std::fs::write(&path, out)?;
-        let (p, v) = (car.sim.pos, car.sim.lin_vel);
+        let (p, v) = (car.sim.pos(), car.sim.lin_vel());
         tracing::info!("wrote {} steps to {}; final pos ({:.3}, {:.3}, {:.3}) speed {:.4} m/s", n, path.display(), p.x, p.y, p.z, v.length());
         return Ok(());
     }

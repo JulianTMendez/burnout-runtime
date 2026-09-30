@@ -99,6 +99,7 @@ pub struct Car {
     pub steering_params: SteeringParams,
     /// Front wheel steering angle (rad, positive = left).
     pub steer_angle: f32,
+    pub crash_model: Option<crate::crash::CrashModel>,
     pub drift: Option<(DriftParams, DriftState)>,
     pub boost: Option<(BoostParams, BoostState)>,
     /// Running brake amount (0..1) that ramps with the pedal.
@@ -130,6 +131,7 @@ impl Car {
             controls: Controls::default(),
             steering_params: SteeringParams::placeholder(),
             steer_angle: 0.0,
+            crash_model: None,
             drift: None,
             boost: None,
             brake_scale: 0.0,
@@ -255,6 +257,9 @@ impl Car {
         if self.engine.gear == 0 {
             std::mem::swap(&mut eg, &mut eb);
         }
+        // gear changes are re-armed every step (and refused while airborne), as in the original
+        self.engine.allow_up = !self.land.has_air;
+        self.engine.allow_down = !self.land.has_air;
         let omega = self.wheels[RL].omega.min(self.wheels[RR].omega);
         let allow_reverse = self.time_standing_still > 0.25 || self.speed_mph < -0.2;
         self.engine.update(EngineInput { wheel_angular_velocity: omega, gas: eg, brake: eb, handbrake: self.handbrake(), steering: c.steering, allow_reverse_drive: allow_reverse, forward_speed: fwd, dt });
@@ -609,6 +614,16 @@ impl Car {
         self.body.lin.y -= GRAVITY * dt;
         self.body.integrate_transform(dt);
         self.susp.post_simulation(&mut self.body, &mut self.land, dt);
+        if let Some(mut cm) = self.crash_model.take() {
+            let inertia = Vec3::ONE / self.body.local_inv_inertia;
+            let rot = Quat::from_mat3(&self.body.rot).normalize();
+            let (mut pos, mut lin, mut ang) = (self.body.pos, self.body.lin, self.body.ang);
+            cm.resolve(self.body.mass, inertia, self.steps, &mut pos, rot, &mut lin, &mut ang, world);
+            self.body.pos = pos;
+            self.body.lin = lin;
+            self.body.ang = ang;
+            self.crash_model = Some(cm);
+        }
         self.steps += 1;
     }
 }

@@ -1,0 +1,206 @@
+//! One interface over the two car simulations: the faithful `Car` and the older placeholder `Sim`.
+//! The viewer and the tools drive cars through this so the two can be compared side by side.
+
+use crate::car::Car;
+use crate::crash::Impact;
+use crate::{GroundHit, Inputs, Sim};
+use glam::{Quat, Vec3};
+
+pub enum AnyCar {
+    Legacy(Box<Sim>),
+    Faithful(Box<Car>),
+}
+
+/// Driver input, all normalised; `steer` is -1 (left) .. +1 (right).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DriverInput {
+    pub throttle: f32,
+    pub brake: f32,
+    pub steer: f32,
+    pub handbrake: bool,
+    pub boost: bool,
+}
+
+impl AnyCar {
+    pub fn is_faithful(&self) -> bool {
+        matches!(self, AnyCar::Faithful(_))
+    }
+
+    pub fn step(&mut self, dt: f32, ground: &dyn Fn([f32; 3], [f32; 3], f32) -> Option<GroundHit>) {
+        match self {
+            AnyCar::Legacy(s) => s.step(dt, ground),
+            AnyCar::Faithful(c) => c.step(dt, ground),
+        }
+    }
+
+    pub fn set_input(&mut self, i: DriverInput) {
+        match self {
+            AnyCar::Legacy(s) => {
+                s.inputs = Inputs { throttle: i.throttle, brake: i.brake, steer: i.steer, handbrake: i.handbrake };
+                s.boost_button = i.boost;
+            }
+            AnyCar::Faithful(c) => {
+                c.controls = crate::car::Controls { gas: i.throttle, brake: i.brake, steering: i.steer, handbrake: i.handbrake, boost: i.boost };
+            }
+        }
+    }
+
+    pub fn boost_pressed(&self) -> bool {
+        match self {
+            AnyCar::Legacy(s) => s.boost_button,
+            AnyCar::Faithful(c) => c.controls.boost,
+        }
+    }
+
+    pub fn pos(&self) -> Vec3 {
+        match self {
+            AnyCar::Legacy(s) => s.pos,
+            AnyCar::Faithful(c) => c.body.pos,
+        }
+    }
+
+    pub fn rot(&self) -> Quat {
+        match self {
+            AnyCar::Legacy(s) => s.rot,
+            AnyCar::Faithful(c) => Quat::from_mat3(&c.body.rot).normalize(),
+        }
+    }
+
+    pub fn set_pose(&mut self, pos: Vec3, rot: Quat) {
+        match self {
+            AnyCar::Legacy(s) => {
+                s.pos = pos;
+                s.rot = rot;
+            }
+            AnyCar::Faithful(c) => {
+                c.body.pos = pos;
+                c.body.rot = glam::Mat3::from_quat(rot);
+                c.body.update_world_inertia();
+            }
+        }
+    }
+
+    pub fn lin_vel(&self) -> Vec3 {
+        match self {
+            AnyCar::Legacy(s) => s.lin_vel,
+            AnyCar::Faithful(c) => c.body.lin,
+        }
+    }
+
+    pub fn ang_vel(&self) -> Vec3 {
+        match self {
+            AnyCar::Legacy(s) => s.ang_vel,
+            AnyCar::Faithful(c) => c.body.ang,
+        }
+    }
+
+    pub fn steps(&self) -> u64 {
+        match self {
+            AnyCar::Legacy(s) => s.steps,
+            AnyCar::Faithful(c) => c.steps,
+        }
+    }
+
+    pub fn forward_speed(&self) -> f32 {
+        match self {
+            AnyCar::Legacy(s) => s.forward_speed(),
+            AnyCar::Faithful(c) => c.forward_speed(),
+        }
+    }
+
+    /// Current gear (0 = reverse).
+    pub fn gear(&self) -> usize {
+        match self {
+            AnyCar::Legacy(s) => s.gear,
+            AnyCar::Faithful(c) => c.engine.gear,
+        }
+    }
+
+    pub fn rpm(&self) -> f32 {
+        match self {
+            AnyCar::Legacy(s) => s.rpm,
+            AnyCar::Faithful(c) => c.engine.rpm,
+        }
+    }
+
+    pub fn steer_angle(&self) -> f32 {
+        match self {
+            AnyCar::Legacy(s) => s.steer_angle,
+            AnyCar::Faithful(c) => c.steer_angle,
+        }
+    }
+
+    /// Height of the centre of mass above the ground plane at rest.
+    pub fn rest_com_height(&self) -> f32 {
+        match self {
+            AnyCar::Legacy(s) => s.rest_com_height(),
+            AnyCar::Faithful(c) => c.rest_height(),
+        }
+    }
+
+    /// Wheel hub position now, relative to the centre of mass.
+    pub fn hub_now(&self, i: usize) -> Vec3 {
+        match self {
+            AnyCar::Legacy(s) => s.hub_now(i),
+            AnyCar::Faithful(c) => c.susp.wheels[i].pos,
+        }
+    }
+
+    /// Wheel visual rotation (rad), when the simulation tracks it.
+    pub fn wheel_rotation(&self, i: usize) -> f32 {
+        match self {
+            AnyCar::Legacy(_) => 0.0,
+            AnyCar::Faithful(c) => c.wheels[i].rotation,
+        }
+    }
+
+    /// Suspension compression of wheel `i` for the trace (metres, 0 when airborne).
+    pub fn wheel_compression(&self, i: usize) -> f32 {
+        match self {
+            AnyCar::Legacy(s) => s.state[i].compression,
+            AnyCar::Faithful(c) => {
+                let w = &c.susp.wheels[i];
+                if w.contact.on_ground {
+                    w.pos.y - w.streamed.y
+                } else {
+                    0.0
+                }
+            }
+        }
+    }
+
+    /// Drift direction label and drift scale while drifting.
+    pub fn drift_info(&self) -> Option<(String, f32)> {
+        let st = match self {
+            AnyCar::Legacy(s) => s.drift_model.as_ref().map(|d| &d.state),
+            AnyCar::Faithful(c) => c.drift.as_ref().map(|(_, s)| s),
+        }?;
+        st.is_drifting().then(|| (format!("{:?}", st.dir), st.drift_scale))
+    }
+
+    pub fn crash_counts(&self) -> (u32, bool) {
+        let cm = match self {
+            AnyCar::Legacy(s) => s.crash_model.as_ref(),
+            AnyCar::Faithful(c) => c.crash_model.as_ref(),
+        };
+        cm.map_or((0, false), |m| (m.impact_count, m.crashed))
+    }
+
+    pub fn last_impact(&self) -> Option<Impact> {
+        match self {
+            AnyCar::Legacy(s) => s.crash_model.as_ref().and_then(|m| m.last_impact),
+            AnyCar::Faithful(c) => c.crash_model.as_ref().and_then(|m| m.last_impact),
+        }
+    }
+
+    /// Re-arm crash detection after a crash has been handled.
+    pub fn clear_crashed(&mut self) {
+        let cm = match self {
+            AnyCar::Legacy(s) => s.crash_model.as_mut(),
+            AnyCar::Faithful(c) => c.crash_model.as_mut(),
+        };
+        if let Some(m) = cm {
+            m.crashed = false;
+        }
+    }
+}

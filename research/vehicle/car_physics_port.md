@@ -19,7 +19,7 @@ contacts (traction lines, above-ground ray) -> air stats -> slam/shunt -> road n
 | 6 | downforce, linear drag | done; surface drag/roughness tables UNKNOWN (treated as zero) |
 | 7 | air behaviour (take-off damping, air ram), water | todo |
 | 8 | connect drift, boost, crash response to the new car | drift + boost connected in `Car::step`; crash response still on the old `Sim` |
-| 9 | viewer switch-over, delete placeholder `Sim` | todo |
+| 9 | viewer switch-over | done: `bp-viewer --world --drop-car` now drives the faithful `Car` by default (`--legacy-physics` selects the old placeholder `Sim`); the old `Sim` stays until air behaviour and crash-state physics are ported |
 
 ## Stage 1 notes (STRONG unless marked)
 - Wheel data: position relative to the centre of mass = streamed wheel position - COM offset, `y += FrontHeight / RearHeight`. Travel stops: `y - max(DownwardMovement, 0.025)` and `y + UpwardMovement`. Radius from the wheel spec scale. Unsprung mass 30 kg.
@@ -42,3 +42,9 @@ contacts (traction lines, above-ground ray) -> air stats -> slam/shunt -> road n
 - Tyre friction per wheel: contact frame from the road normal and the pair's roll direction; slip `(wheelSurfaceSpeed - vLong) / max(|vLong|, 1)`; load `m_wheel g n_y`; grip curves (drift curve while drifting); friction cone `min(mu (N + downforce), adhesive limit)` with a static -> dynamic latch; reaction on the body is applied at the wheel's rest x/z with the body-roll height offsets. Wheel pairs are solved rear, drain, front, drain.
 - Engine: measured against the model's own expectations only (shape of the torque curve, gear selection, rev limiter). The gear-hunting at launch (1 <-> 2) comes straight from the documented rules (flywheel is dragged to the wheel speed by `TransmissionEfficiency x clutch` every step, then the gear-down hysteresis fires); whether the retail game hunts the same way is UNKNOWN.
 - Headline numbers of the coupe test car (placeholder engine, tyres with the retail static mu of 3.1): 0-60 mph 3.3 s, reaches the 170 mph speed cap (the engine drive is cut above `MaxSpeed`), stops from 30 m/s in 4.75 s, settles level on flat ground and on an 8 degree ramp. These are NOT validated against the retail game.
+
+## Viewer comparison (real city, same start, full throttle, CARBB1GT data)
+Faithful car: 7.0 m/s after 1 s, 16.9 m/s after 2 s (about 0-100 km/h in 2.8 s), shifts 1 -> 2 at 2.5 s, 3rd by 5 s, 4th by 12 s. Old placeholder: 5.4 m/s after 2 s, first gear for 6 s. The faithful numbers come from the retail static friction (3.1) and the documented drive-torque path; there is no retail reference run to compare against.
+
+## Still to port
+Air behaviour (take-off damping, air ram), water, slam/shunt/showtime, crash-state physics (the extra impulses while crashing, the crash scrub in the wheel pass), the real surface tables (grip/roughness/drag per surface id), traffic physics.
