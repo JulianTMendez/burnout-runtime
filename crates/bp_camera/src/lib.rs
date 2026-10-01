@@ -10,6 +10,8 @@
 //! operations and constants (quoted from the original's image by the notes); the things not
 //! ported yet are listed in `research/camera.md`.
 
+pub mod crash;
+
 use glam::{Mat3, Quat, Vec3};
 
 pub const DEG_TO_RAD: f32 = 0.017_453_292;

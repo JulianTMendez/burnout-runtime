@@ -121,6 +121,12 @@ struct Cli {
     dent: Option<f32>,
     #[arg(long, default_value = "front")]
     dent_side: String,
+    /// Debug: with --screenshot, start a crash at this speed (mph) and render the replay camera
+    /// `--crash-time` seconds in
+    #[arg(long)]
+    crash_test: Option<f32>,
+    #[arg(long, default_value_t = 1.0)]
+    crash_time: f32,
     /// Do not draw the collision-derived base ground under the world
     #[arg(long)]
     no_ground: bool,
@@ -504,6 +510,15 @@ struct DropCar {
     frozen: HashMap<usize, Vec<Vec3>>,
     /// Seconds the car stays in the crashing state after a hard hit (full-strength deformation).
     crash_timer: f32,
+    /// The authored crash replay camera (None when CAMERAS.BUNDLE is missing).
+    crash_dir: Option<bp_camera::crash::CrashDirector>,
+    pending_hit: Option<bp_camera::crash::HitInfo>,
+    crash_out: Option<bp_camera::crash::CrashOutput>,
+    /// Simulation speed the replay asks for (1 = real time).
+    sim_scale: f32,
+    max_speed_mph: f32,
+    half_extents: Vec3,
+    speed_before_mph: f32,
     deform_dirty: bool,
     camera: bp_camera::ChaseCamera,
     cam_pose: Option<bp_camera::CameraPose>,
@@ -623,6 +638,7 @@ impl DropCar {
         let origin = Vec3::from(def.spec.mesh_offset) - Vec3::new(0.0, self.com_h, 0.0);
         self.crash_timer = (self.crash_timer - dt).max(0.0);
         let crash_speed = self.sim.crash_speed_mps();
+        self.speed_before_mph = lin.length() / bp_camera::MPH_TO_MPS;
         let predicted = pos + lin * dt;
         for i in 0..def.spec.sensors.len() {
             let radius = def.spec.sensors[i].radius;
@@ -653,7 +669,10 @@ impl DropCar {
                 let d = 1.0 / mass + n.dot((inv_i * r.cross(n)).cross(r));
                 let j = -vn / d;
                 if crash_speed.is_some_and(|s| -vn >= s) {
-                    self.crash_timer = 3.0;
+                    if self.crash_timer <= 0.0 {
+                        self.pending_hit = Some(bp_camera::crash::HitInfo { normal_out: -n, speed_mph: lin.length() / bp_camera::MPH_TO_MPS, vs_wall: true });
+                    }
+                    self.crash_timer = 6.0;
                 }
                 let local = rot.transpose() * (n * j);
                 let imp = bp_deform::solve::Impulse {
@@ -743,6 +762,58 @@ impl DropCar {
             self.sim.detach_wheel(i);
         }
         self.deform_dirty = true;
+    }
+
+    /// Advance the crash replay camera by one rendered frame of `dt` real seconds in which the
+    /// simulation ran `steps` fixed steps.
+    fn update_crash_cam(&mut self, dt: f32, steps: u32) {
+        let Some(dir) = self.crash_dir.as_mut() else {
+            self.crash_out = None;
+            self.sim_scale = 1.0;
+            return;
+        };
+        let rot = glam::Mat3::from_quat(self.sim.rot());
+        let origin = self.sim.pos() - rot.y_axis * self.com_h;
+        let car = bp_camera::Frame { r: rot, t: origin };
+        let ground = &self.ground;
+        let ray = |from: Vec3, to: Vec3| -> Option<(Vec3, Vec3)> {
+            let d = to - from;
+            let len = d.length();
+            if len < 1e-4 {
+                return None;
+            }
+            ground.raycast(from.to_array(), (d / len).to_array(), len).map(|h| (Vec3::from(h.point), Vec3::from(h.normal)))
+        };
+        let down = ground.raycast(self.sim.pos().to_array(), [0.0, -1.0, 0.0], 3.0).map(|h| Vec3::from(h.normal));
+        let gameplay = self.cam_pose.unwrap_or(bp_camera::CameraPose { frame: car, fov_deg: 90.0 });
+        let input = bp_camera::crash::CrashInput {
+            dt_game: dt,
+            dt_sim: steps as f32 / SIM_HZ as f32,
+            crashing: self.crash_timer > 0.0,
+            hit: self.pending_hit.take(),
+            car,
+            car_up_ground_normal: down,
+            max_speed_mph: self.max_speed_mph,
+            half_extents: self.half_extents,
+            gameplay,
+            ray: &ray,
+            random: 0.0,
+        };
+        self.crash_out = dir.update(&input);
+        self.sim_scale = self.crash_out.map_or(1.0, |o| o.sim_time_scale);
+    }
+
+    /// Debug aid: start a crash now and run the replay for `seconds` of real time.
+    fn debug_crash(&mut self, speed_mph: f32, seconds: f32) {
+        let rot = glam::Mat3::from_quat(self.sim.rot());
+        self.pending_hit = Some(bp_camera::crash::HitInfo { normal_out: rot.z_axis, speed_mph, vs_wall: true });
+        self.crash_timer = 6.0;
+        let frames = (seconds * 60.0) as u32;
+        for _ in 0..frames {
+            let n = self.clock.advance(Duration::from_secs_f32(self.sim_scale / 60.0));
+            self.step(n);
+            self.update_crash_cam(1.0 / 60.0, n);
+        }
     }
 
     fn car_frame(&self) -> bp_deform::parts::CarFrame {
@@ -1063,46 +1134,6 @@ impl Streamer {
 
 // ---------------------------------------------------------------- cameras
 
-/// Crash replay: slow motion with a cinematic camera that sweeps round the car.
-const CRASH_CAM_SECS: f32 = 4.5;
-const CRASH_CAM_SLOW_SECS: f32 = 3.0;
-const CRASH_CAM_SLOW: f32 = 0.15;
-
-struct CrashCam {
-    /// Real seconds since the crash.
-    t: f32,
-    /// Camera yaw (degrees) at the start, and the sweep direction (+1 / -1).
-    yaw0: f32,
-    dir: f32,
-}
-
-/// Simulation speed factor `t` seconds into the replay: slow, then easing back to real time.
-fn crash_time_scale(t: f32) -> f32 {
-    if t <= CRASH_CAM_SLOW_SECS {
-        CRASH_CAM_SLOW
-    } else {
-        let k = ((t - CRASH_CAM_SLOW_SECS) / (CRASH_CAM_SECS - CRASH_CAM_SLOW_SECS)).clamp(0.0, 1.0);
-        let k = k * k * (3.0 - 2.0 * k);
-        CRASH_CAM_SLOW + (1.0 - CRASH_CAM_SLOW) * k
-    }
-}
-
-/// Camera (yaw, pitch, distance) `t` seconds into the replay: starts wide and low on the side
-/// of the impact, then sweeps round and dollies in.
-fn crash_cam_pose(cam: &CrashCam) -> (f32, f32, f32) {
-    let k = (cam.t / CRASH_CAM_SECS).clamp(0.0, 1.0);
-    let e = k * k * (3.0 - 2.0 * k);
-    (cam.yaw0 + cam.dir * 70.0 * e, 8.0 + 14.0 * e, 12.0 - 5.5 * e)
-}
-
-/// Where the replay camera starts: in front of the surface that was hit, 60 degrees to one side.
-fn crash_cam_start(impact_normal: Vec3, step: u64) -> CrashCam {
-    let n = Vec3::new(impact_normal.x, 0.0, impact_normal.z);
-    let base = if n.length() > 1e-3 { n.x.atan2(n.z).to_degrees() } else { 0.0 };
-    let dir = if step % 2 == 0 { 1.0 } else { -1.0 };
-    CrashCam { t: 0.0, yaw0: base - dir * 60.0, dir }
-}
-
 fn dir_from(yaw: f32, pitch: f32) -> Vec3 {
     Vec3::new(
         pitch.to_radians().cos() * yaw.to_radians().sin(),
@@ -1174,7 +1205,6 @@ struct App {
     scene: Option<Scene>,
     orbit: Orbit,
     chase: bool,
-    crash_cam: Option<CrashCam>,
     crash_cam_enabled: bool,
     audio: Option<audio::Audio>,
     sparks: Sparks,
@@ -1194,8 +1224,9 @@ struct App {
 
 impl App {
     fn camera(&self, aspect: f32) -> (Mat4, Vec3) {
-        if self.fly.is_none() && self.chase && self.crash_cam.is_none() {
-            if let Some(pose) = self.drop.as_ref().and_then(|d| d.render_camera()) {
+        if self.fly.is_none() && self.chase {
+            let replay = self.drop.as_ref().and_then(|d| d.crash_out).map(|o| o.pose);
+            if let Some(pose) = replay.or_else(|| self.drop.as_ref().and_then(|d| d.render_camera())) {
                 let eye = pose.frame.t;
                 let view = Mat4::look_to_rh(eye, pose.frame.z(), pose.frame.y());
                 // the authored field of view is horizontal
@@ -1560,7 +1591,7 @@ impl ApplicationHandler for App {
                     tracing::info!("camera relative to car (x left, y up, z forward): {:.2?}, fov {:.1}, params {:?}", rel, pose.fov_deg, car.camera.params);
                 }
                 if let Some(d) = &car.deform {
-                    tracing::info!("deformation after {} steps: max sensor displacement {:.3} m, chain overruns {}", self.cli.sim_steps, d.max_displacement(), d.chain_overruns);
+                    tracing::info!("deformation after {} steps: max sensor displacement {:.3} m, chain overruns {}; crash timer {:.1}, hit {:?}", self.cli.sim_steps, d.max_displacement(), d.chain_overruns, car.crash_timer, car.pending_hit);
                 }
             }
         }
@@ -1571,6 +1602,13 @@ impl ApplicationHandler for App {
             self.upload_deformation();
             if let (Some(speed), Some(car)) = (self.cli.dent, &mut self.drop) {
                 car.debug_dent(speed, &self.cli.dent_side);
+            }
+            self.upload_deformation();
+            if let (Some(mph), Some(car)) = (self.cli.crash_test, &mut self.drop) {
+                car.debug_crash(mph, self.cli.crash_time);
+                if let Some(d) = &car.crash_dir {
+                    tracing::info!("{}; max speed {:.0} mph; crash replay: shot {:?}, crash type {:?}, camera {:?}", d.debug, car.max_speed_mph, d.current_shot(), d.crash_type(), car.crash_out.map(|o| (o.pose.frame.t, o.pose.fov_deg, o.sim_time_scale)));
+                }
             }
             self.upload_deformation();
             let (vp, cam) = self.camera(pw as f32 / ph as f32);
@@ -1676,9 +1714,6 @@ impl ApplicationHandler for App {
                     Key::Character("h") => self.chase = !self.chase,
                     Key::Character("x") => {
                         self.crash_cam_enabled = !self.crash_cam_enabled;
-                        if !self.crash_cam_enabled {
-                            self.crash_cam = None;
-                        }
                     }
                     Key::Character("f") => {
                         self.fly = match self.fly.take() {
@@ -1730,9 +1765,20 @@ impl ApplicationHandler for App {
                         });
                     }
                     // crash replay: slow the simulation and take over the camera
-                    let scale = self.crash_cam.as_ref().map_or(1.0, |c| crash_time_scale(c.t));
-                    let n = car.clock.advance(Duration::from_secs_f32(dt * scale));
+                    let n = car.clock.advance(Duration::from_secs_f32(dt * car.sim_scale));
                     car.step(n);
+                    if self.crash_cam_enabled && car.crash_timer <= 0.0 && car.pending_hit.is_none() && car.sim.crash_counts().1 {
+                        // the body box crashed without any sensor sphere noticing: start the replay anyway
+                        if let Some(imp) = car.sim.last_impact() {
+                            car.pending_hit = Some(bp_camera::crash::HitInfo { normal_out: -imp.normal, speed_mph: car.speed_before_mph.max(imp.closing_speed / bp_camera::MPH_TO_MPS), vs_wall: true });
+                            car.crash_timer = 6.0;
+                        }
+                    }
+                    car.sim.clear_crashed();
+                    if let Some(dir) = car.crash_dir.as_mut() {
+                        dir.enabled = self.crash_cam_enabled;
+                    }
+                    car.update_crash_cam(dt, n);
                     for fx in car.fx.drain(..) {
                         match fx {
                             Fx::Spark { pos, dir, amount } => self.sparks.emit(pos, dir, amount),
@@ -1747,15 +1793,6 @@ impl ApplicationHandler for App {
                     if let Some(a) = &mut self.audio {
                         a.tick(dt);
                     }
-                    if self.crash_cam_enabled && self.crash_cam.is_none() {
-                        if car.sim.crash_counts().1 {
-                            if let Some(imp) = car.sim.last_impact() {
-                                self.crash_cam = Some(crash_cam_start(imp.normal, imp.step));
-                                tracing::info!("crash at {:.1} m/s: replay camera", imp.closing_speed);
-                            }
-                        }
-                        car.sim.clear_crashed(); // re-arm for the next crash
-                    }
                     self.orbit.center = car.sim.pos() + Vec3::Y * 0.8;
                     {
                         let k = |c: KeyCode| self.keys.contains(&c);
@@ -1767,19 +1804,7 @@ impl ApplicationHandler for App {
                             car.aspect = r.aspect();
                         }
                     }
-                    if let Some(cc) = &mut self.crash_cam {
-                        cc.t += dt;
-                        let (yaw, pitch, dist) = crash_cam_pose(cc);
-                        self.orbit.yaw = yaw;
-                        self.orbit.pitch = pitch;
-                        self.orbit.dist = dist;
-                        if cc.t >= CRASH_CAM_SECS {
-                            self.crash_cam = None;
-                            car.camera.snap_to_car();
-                            self.orbit.pitch = 15.0;
-                            self.orbit.dist = 9.0;
-                        }
-                    } else if self.chase && self.fly.is_none() {
+                    if self.chase && self.fly.is_none() {
                         // Follow behind the car: camera direction (from car to eye) is opposite the heading.
                         let fwd = car.sim.rot() * Vec3::Z;
                         let want = fwd.x.atan2(fwd.z).to_degrees() + 180.0;
@@ -2143,6 +2168,7 @@ fn main() -> Result<()> {
         }
         let mut camera = bp_camera::ChaseCamera::new(camera_params);
         let camera_data = load_camera_data(inst);
+        let deform_half = deform_state.as_ref().map_or(Vec3::new(0.9, 0.6, 2.3), |d| Vec3::from(d.spec.handling_body_dimensions));
         if let Some(shake) = camera_data.as_deref().and_then(|d| bp_ice::shake_take(d, 2)) {
             let keys = (0..shake.num_keys(11)).map(|k| [shake.float(bp_ice::el::SHAKE_QUAT_X, k), shake.float(bp_ice::el::SHAKE_QUAT_Y, k), shake.float(bp_ice::el::SHAKE_QUAT_Z, k)]).collect();
             camera.set_boost_shake(keys);
@@ -2155,6 +2181,13 @@ fn main() -> Result<()> {
             frozen: HashMap::new(),
             deform: deform_state,
             crash_timer: 0.0,
+            crash_dir: camera_data.clone().map(bp_camera::crash::CrashDirector::new),
+            pending_hit: None,
+            crash_out: None,
+            sim_scale: 1.0,
+            max_speed_mph: handling.as_ref().ok().map_or(170.0, |h| h.max_speed),
+            half_extents: deform_half,
+            speed_before_mph: 0.0,
             deform_dirty: false,
             camera,
             cam_pose: None,
@@ -2228,7 +2261,6 @@ fn main() -> Result<()> {
         scene: None,
         orbit,
         chase: !cli_no_chase,
-        crash_cam: None,
         crash_cam_enabled: !cli_no_crash_cam,
         audio: (want_audio && has_drop).then(audio::Audio::new),
         sparks: Sparks { seed: 0xC0FFEE, ..Default::default() },
@@ -2263,36 +2295,5 @@ fn main() -> Result<()> {
     match app.error {
         Some(e) => Err(e),
         None => Ok(()),
-    }
-}
-
-#[cfg(test)]
-mod crash_cam_tests {
-    use super::*;
-
-    #[test]
-    fn time_scale_is_slow_then_recovers_to_real_time() {
-        assert_eq!(crash_time_scale(0.0), CRASH_CAM_SLOW);
-        assert_eq!(crash_time_scale(CRASH_CAM_SLOW_SECS), CRASH_CAM_SLOW);
-        assert!((crash_time_scale(CRASH_CAM_SECS) - 1.0).abs() < 1e-6);
-        let mut prev = 0.0;
-        for i in 0..=45 {
-            let s = crash_time_scale(i as f32 * 0.1);
-            assert!(s >= prev - 1e-6 && (CRASH_CAM_SLOW..=1.0 + 1e-6).contains(&s));
-            prev = s;
-        }
-    }
-
-    #[test]
-    fn camera_starts_beside_the_impact_and_dollies_in() {
-        let a = crash_cam_start(Vec3::new(0.0, 0.0, -1.0), 10);
-        let b = crash_cam_start(Vec3::new(0.0, 0.0, -1.0), 11);
-        assert_eq!(a.dir, -b.dir);
-        // the wall normal points at yaw 180; the camera starts 60 degrees to one side of it
-        assert!((a.yaw0 - 120.0).abs() < 1e-3 || (a.yaw0 - 240.0).abs() < 1e-3);
-        let start = crash_cam_pose(&CrashCam { t: 0.0, ..a });
-        let end = crash_cam_pose(&CrashCam { t: CRASH_CAM_SECS, ..a });
-        assert!(end.2 < start.2 && end.1 > start.1);
-        assert!(((end.0 - start.0).abs() - 70.0).abs() < 1e-3);
     }
 }

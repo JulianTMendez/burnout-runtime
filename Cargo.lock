@@ -292,6 +292,7 @@ dependencies = [
 name = "bp_camera"
 version = "0.1.0"
 dependencies = [
+ "bp_ice",
  "glam",
 ]
 

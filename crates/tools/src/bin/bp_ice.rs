@@ -25,6 +25,46 @@ fn main() -> Result<()> {
                 println!("  [{i}] class {:#x} key {:#x} take {:?}", s.class, s.key, t.map(|t| (t.guid, t.name.clone(), t.length)));
             }
         }
+        (Some("play"), Some(g)) => {
+            let t = cam.takes.get(g.parse()?).context("no such take")?;
+            println!("{} len {:.2}s", t.name, t.length);
+            for i in 0..=20 {
+                let p = i as f32 / 20.0;
+                let s = cam.takes.sample(t, p);
+                println!(
+                    "  p {:.2} eye ({:7.2},{:7.2},{:7.2}) sp{} look ({:7.2},{:7.2},{:7.2}) sp{} dutch {:6.3} lens {:5.1} timescale {:5.1} shake {} amp {:.2} blend {:3.0} lag {:3.0}",
+                    p, s.f(el::EYE_X), s.f(el::EYE_Y), s.f(el::EYE_Z), s.i(el::SPACE_EYE), s.f(el::LOOK_X), s.f(el::LOOK_Y), s.f(el::LOOK_Z), s.i(el::SPACE_LOOK),
+                    s.f(el::DUTCH), s.f(el::LENS_LENGTH), s.f(el::TIME_SCALE), s.i(el::SHAKE_TYPE), s.f(el::SHAKE_AMPLITUDE), s.f(el::CAMERA_BLEND_AMOUNT), s.f(el::CAMERA_LAG_AMOUNT)
+                );
+            }
+        }
+        (Some("props"), Some(name)) => {
+            for (i, s) in cam.group(&name).iter().enumerate() {
+                let l = cam.layout_of(s.key, 16);
+                let name = cam.take_of(*s).map(|t| t.name.clone()).unwrap_or_default();
+                if let Some(l) = l {
+                    let w = |k: usize| u32::from_le_bytes(l[k * 4..k * 4 + 4].try_into().unwrap());
+                    println!("  [{i:2}] {name:<24} suitable {:#06x} props {:#06x}", w(0), w(1));
+                }
+            }
+        }
+        (Some("spaces"), Some(name)) => {
+            for s in cam.group(&name) {
+                if let Some(t) = cam.take_of(s) {
+                    let mut eye = std::collections::BTreeSet::new();
+                    let mut look = std::collections::BTreeSet::new();
+                    for k in 0..t.num_intervals(0) {
+                        eye.insert(t.int(el::SPACE_EYE, k));
+                        look.insert(t.int(el::SPACE_LOOK, k));
+                    }
+                    let sub = (0..t.num_intervals(10)).any(|k| t.int(el::CONTAINS_SUBTAKE, k) != 0);
+                    let blend_max = (0..t.num_keys(1)).map(|k| t.float(el::CAMERA_BLEND_AMOUNT, k)).fold(0.0f32, f32::max);
+                    let lag_max = (0..t.num_keys(1)).map(|k| t.float(el::CAMERA_LAG_AMOUNT, k)).fold(0.0f32, f32::max);
+                    println!("  blend max {blend_max} lag max {lag_max}");
+                    println!("  {:<22} len {:>5.2} keys {:>3} eye spaces {:?} look spaces {:?} subtake {} shake {:?}", t.name, t.length, t.num_keys(0), eye, look, sub, (0..t.num_intervals(3)).map(|k| t.int(el::SHAKE_TYPE, k)).collect::<Vec<_>>());
+                }
+            }
+        }
         (Some(g), None) => dump(cam.takes.get(g.parse()?).context("no such take")?, true),
         _ => {
             let mut keys = 0;

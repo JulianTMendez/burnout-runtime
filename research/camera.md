@@ -13,8 +13,19 @@ Implemented in `crates/bp_camera` (pure math, deterministic), fed by `crates/vie
 8. Impact shake from the hardest collision impulse; boost widens the field of view (`BoostFOV`, temp-boost ramp).
 9. Final field of view = 2*atan(tan(fov/2)*1.2), clamped 1..160 degrees, treated as horizontal on a 16:9 picture (UNKNOWN whether retail is vertical).
 
-## Simplifications (todo)
-- The pitch mover of the look controller is a simple exponential follower, not the original's.
-- Boost screen shake (ICE) and the camera-vs-world collision/push-out are not ported.
-- `crashing` is never set; crash replay still uses the separate slow-motion orbit (X key).
-- Keys: Q/E look, B look back, H toggles the chase camera.
+## Later additions
+- **Fixed step**: the chase camera runs on the simulation's 60 Hz step, the viewer blends the last two poses (and the car's pose) for the frame.
+- **Boost shake**: the authored shake take "type 2" (30 Hz rotation keys, `CAMERAS.BUNDLE`) played at `amplitude = grounded * (speedRatio + boostFovAmount) * speedRatio * 9`, plus a rate-limited random pitch vibration (`bump += clamp(r^3 - bump, +-0.07)`; angle `bump * 0.01 / 10 * amplitude`), applied about the camera's own axes with a focal compensation of `tan(pitch) * 10` on y.
+- **World collision**: four line tests from the car to the corners of a box two near-clip distances (0.3 m) ahead of the camera (half extents from the field of view, capped 0.6 x 0.5); a corner inside a surface moves the camera along the car direction (or along the hit-to-corner vector when that is shorter). The allowed car-to-camera distance snaps in when a wall pulls the camera closer and eases back by 10 % per step. Deviation: the lines start 0.6 m above the car's origin (the original starts at the origin, which is on the road).
+- **FOV** is the horizontal field of view (kept constant across window shapes).
+
+## Crash replay camera (`bp_camera::crash`, `bp_ice`)
+- The retail `CAMERAS.BUNDLE` holds 565 ICE takes (resource 0x41; layout in `bp_ice`) and the attribute vault that names them (shot groups by decimal string key: crash shots 542963 low energy, 543590 normal, 494628 high; shakes 428114).
+- **Crash type** from the speed against the car's top speed: below `max - 50 mph` low, below `max - 20` normal, otherwise high. **Analysis**: front/rear/left/right from the car-to-obstacle normal against the car axes (67.5 degrees each way), plus the "left of line of action" hint.
+- **Shot selection**: two shots from the group, A preferring the hinted side, B required top-down; each ranked by matching crash-event bits, then preferred properties, then least recently used. Both first frames are checked for a clear view of the car; if both are blocked the next best suitable shots are tried (the original falls back to other camera kinds).
+- **Playback** (real time, not slowed): `param = t / length`; eye and look are taken in the take's spaces (car, impact = the car's heading frame on the ground, frozen when the crash starts), look-at with y up, dutch roll in turns, field of view `atan(15.96 / lens)` degrees (horizontal), camera lag (a slerp towards the take with `1 - lag`), the authored shake take, and an optional blend towards the chase camera along the take's blend curve.
+- **Slow motion**: the take's TIME_SCALE (percent) is the simulation speed, floored at 0.005. Every third high-energy wall crash plays the whole shot at a random 0.5-1 % speed.
+- **Window**: the crash lasts 6 s of simulated time. A finished shot hands back to the chase camera; after the crash the chase camera shows for 0.5 s, then a 1 s blend from the last crash pose.
+- Not ported: tumbling / bystander / stationary moments, car-vs-car shots, the airborne slow-motion burst and the random impact shake, depth of field, letterbox, post-effect hooks, the collision policy of ICE cameras.
+
+Keys: Q/E look, B look back, H toggles the chase camera, X toggles the crash replay.

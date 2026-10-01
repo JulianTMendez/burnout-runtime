@@ -7,6 +7,9 @@
 //! element descriptions); confidence STRONG for the layout (the 565 takes of the retail bundle all
 //! parse with in-range counts), LIKELY for value scaling where noted.
 
+pub mod eval;
+pub use eval::Sample;
+
 use attrib_sys::Vault;
 use std::collections::HashMap;
 
