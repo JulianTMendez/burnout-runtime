@@ -189,6 +189,70 @@ impl Rng {
     }
 }
 
+// ------------------------------------------------------------------------------ smooth mover
+
+/// The look controller's pitch follower: a speed-limited mover with soft ends that, when
+/// centering is on, relaxes to level while the stick is idle. Follows the original's mover.
+#[derive(Debug, Clone, Default)]
+pub struct SmoothMover {
+    pub value: f32,
+    speed: f32,
+    centering_rate: f32,
+}
+
+impl SmoothMover {
+    const DAMPENING_RANGE: f32 = 8.0;
+    const MAX_SPEED: f32 = 45.0;
+    const DEAD_ZONE: f32 = 0.1;
+    const BRAKING_LAG: f32 = 0.5;
+    const NORMAL_LAG: f32 = 0.1;
+    const CENTERING_RATE: f32 = 0.05;
+    const CENTERING_BLEND: f32 = 0.05;
+
+    fn edge_speed(&self, min: f32, max: f32) -> Option<f32> {
+        let edge = |limit: f32| (1.0 - (limit - self.value).abs() / Self::DAMPENING_RANGE) * -Self::MAX_SPEED + Self::MAX_SPEED;
+        if self.value > max - Self::DAMPENING_RANGE {
+            Some(edge(max))
+        } else if self.value < min + Self::DAMPENING_RANGE {
+            Some(edge(min))
+        } else {
+            None
+        }
+    }
+
+    pub fn update(&mut self, dt: f32, force: f32, min: f32, max: f32, centering: bool) -> f32 {
+        if centering {
+            self.centering_rate += (Self::CENTERING_RATE - self.centering_rate) * Self::CENTERING_BLEND;
+            if force.abs() <= Self::DEAD_ZONE {
+                self.value += self.centering_rate * -self.value;
+            } else {
+                let adjusted = self.edge_speed(min, max).unwrap_or(Self::MAX_SPEED);
+                self.speed = adjusted * force;
+                self.value = (self.value + self.speed * dt).clamp(min, max);
+            }
+        } else {
+            let new_speed = if force.abs() <= Self::DEAD_ZONE {
+                self.speed + Self::NORMAL_LAG * -self.speed
+            } else {
+                let mut adjusted = Self::MAX_SPEED;
+                let mut lag = Self::NORMAL_LAG;
+                if self.value > max - Self::DAMPENING_RANGE && force > 0.0 {
+                    adjusted = (1.0 - (max - self.value).abs() / Self::DAMPENING_RANGE) * -Self::MAX_SPEED + Self::MAX_SPEED;
+                    lag = Self::BRAKING_LAG;
+                } else if self.value < min + Self::DAMPENING_RANGE && force < 0.0 {
+                    adjusted = (1.0 - (min - self.value).abs() / Self::DAMPENING_RANGE) * -Self::MAX_SPEED + Self::MAX_SPEED;
+                    lag = Self::BRAKING_LAG;
+                }
+                (adjusted * force - self.speed) * lag + self.speed
+            };
+            self.speed = new_speed;
+            self.centering_rate = 0.0;
+            self.value = (self.value + new_speed * dt).clamp(min, max);
+        }
+        self.value
+    }
+}
+
 // ------------------------------------------------------------------------------ shake
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -477,6 +541,7 @@ pub struct ChaseCamera {
     look_yaw_velocity: f32,
     look_yaw_return_rate: f32,
     look_pitch_deg: f32,
+    pitch_mover: SmoothMover,
     lookback: bool,
     was_lookback: bool,
     rotated: bool,
@@ -527,6 +592,7 @@ impl ChaseCamera {
             look_yaw_velocity: 0.0,
             look_yaw_return_rate: 0.0,
             look_pitch_deg: 0.0,
+            pitch_mover: SmoothMover::default(),
             lookback: false,
             was_lookback: false,
             rotated: false,
@@ -574,10 +640,8 @@ impl ChaseCamera {
             self.look_yaw_deg = smallest_difference_rad(0.0, self.look_yaw_deg * DEG_TO_RAD) * RAD_TO_DEG;
             self.look_yaw_return_rate = 0.0;
         }
-        // pitch: follows the stick within the limits and relaxes to level (simplified smooth mover)
-        let target = (self.stick.1 * max_pitch).clamp(min_pitch, max_pitch);
-        self.look_pitch_deg += (target - self.look_pitch_deg) * 0.1;
-        self.rotated = self.look_yaw_deg.abs() > f32::EPSILON;
+        self.look_pitch_deg = self.pitch_mover.update(dt, self.stick.1, min_pitch, max_pitch, !paused);
+        self.rotated = self.look_yaw_deg.abs() > 1.192_092_9e-7;
     }
 
     fn calc_spring_coeffs(&self, speed_mph: f32, x: f32, y: f32) -> (Vec3, Vec3) {
@@ -750,7 +814,9 @@ impl ChaseCamera {
             self.last_player = car_frame;
             self.look_yaw_deg = 0.0;
             self.look_yaw_velocity = 0.0;
+            self.look_yaw_return_rate = 0.0;
             self.look_pitch_deg = 0.0;
+            self.pitch_mover = SmoothMover::default();
         }
         if car.crashing {
             vel_transform.r = self.last_player.r;

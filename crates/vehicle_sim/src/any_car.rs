@@ -209,6 +209,14 @@ impl AnyCar {
         }
     }
 
+    /// Seconds without traction (the vehicle's own air-time statistic); 0 for the legacy model.
+    pub fn time_in_air(&self) -> f32 {
+        match self {
+            AnyCar::Legacy(_) => 0.0,
+            AnyCar::Faithful(c) => c.land.time_without_traction,
+        }
+    }
+
     /// True when no wheel touches the road.
     pub fn airborne(&self) -> bool {
         match self {

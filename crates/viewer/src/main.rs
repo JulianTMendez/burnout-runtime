@@ -558,7 +558,7 @@ impl DropCar {
         let v = sim.lin_vel();
         let mph = sim.forward_speed() / bp_camera::MPH_TO_MPS;
         let airborne = sim.airborne();
-        self.time_in_air = if airborne { self.time_in_air + dt } else { 0.0 };
+        self.time_in_air = sim.time_in_air();
         let mut hardest = 0.0;
         if let Some(imp) = sim.last_impact() {
             if imp.step != self.seen_impact_step {
