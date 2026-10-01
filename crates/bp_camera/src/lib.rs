@@ -226,6 +226,80 @@ impl Shake {
     }
 }
 
+// ------------------------------------------------------------------------------ boost shake
+
+/// The speed shake: an authored 30 Hz rotation take (the game's "shake type 2") played back with
+/// random pitch vibration on top. Mirrors the behaviour of the original's ICE shake controller.
+#[derive(Debug, Clone)]
+pub struct BoostShake {
+    /// Quaternion vector parts per key of the take.
+    keys: Vec<[f32; 3]>,
+    running: f32,
+    bump: f32,
+    rng: Rng,
+    matrix: Frame,
+}
+
+const SHAKE_FOCAL_DISTANCE: f32 = 10.0;
+const SHAKE_VIBRATION_AMOUNT: f32 = 0.07;
+
+impl BoostShake {
+    pub fn new(keys: Vec<[f32; 3]>) -> Self {
+        BoostShake { keys, running: 0.0, bump: 0.0, rng: Rng::new(0xC87C_D8C9_1AD0_891B), matrix: Frame { r: Mat3::IDENTITY, t: Vec3::ZERO } }
+    }
+
+    pub fn matrix(&self) -> Frame {
+        self.matrix
+    }
+
+    /// Advance by `dt`; `amplitude` scales the take, `frequency` its playback speed.
+    pub fn update(&mut self, dt: f32, amplitude: f32, frequency: f32) {
+        self.running += dt;
+        // random walk towards r^3, rate limited: a pitch vibration that is mostly quiet and spikes
+        let r = self.rng.float(-1.0, 1.0);
+        self.bump += (r * r * r - self.bump).clamp(-SHAKE_VIBRATION_AMOUNT, SHAKE_VIBRATION_AMOUNT);
+        let vibration = self.bump * 0.01 * (1.0 / SHAKE_FOCAL_DISTANCE) * amplitude;
+        if amplitude == 0.0 || self.keys.is_empty() {
+            return;
+        }
+        let frame = frequency * self.running * ICE_FPS;
+        let whole = frame.trunc();
+        let count = self.keys.len() as i64;
+        let key = |v: i64| v.rem_euclid(count) as usize;
+        let (a, b) = (self.sample(key(whole as i64), amplitude), self.sample(key(whole as i64 + 1), amplitude));
+        let t = frame - whole;
+        let (mut qa, qb) = (a, b);
+        let mut dot = qa.dot(qb);
+        if dot < 0.0 {
+            qa = -qa;
+            dot = -dot;
+        }
+        let q = if dot > (5.0f32 * DEG_TO_RAD).cos() {
+            qa + (qb - qa) * t
+        } else {
+            let angle = dot.acos();
+            qa * (((1.0 - t) * angle).sin() / angle.sin()) + qb * ((t * angle).sin() / angle.sin())
+        };
+        let q = q.normalize();
+        let m = Frame { r: Mat3::from_quat(q), t: Vec3::ZERO };
+        let mut angles = euler_zxy_from_frame(&m, None, 0.01);
+        angles.x += vibration;
+        let mut out = Frame::IDENTITY;
+        rotate_by_euler_zxy(&mut out, angles);
+        out.t.y -= angles.x.tan() * SHAKE_FOCAL_DISTANCE;
+        self.matrix = out;
+    }
+
+    fn sample(&self, k: usize, amplitude: f32) -> Quat {
+        let v = Vec3::from(self.keys[k]) * (amplitude / SHAKE_FOCAL_DISTANCE);
+        let rem = 1.0 - v.length();
+        Quat::from_xyzw(v.x, v.y, v.z, if rem == 0.0 { 0.0 } else { rem.max(0.0).sqrt() })
+    }
+}
+
+/// Seconds-to-key rate of ICE takes.
+const ICE_FPS: f32 = 30.0;
+
 // ------------------------------------------------------------------------------ parameters
 
 /// The per-car camera tuning (the seventeen authored values plus the camera defaults).
@@ -395,6 +469,7 @@ pub struct ChaseCamera {
     // speed / boost responders
     speed_ratio: f32,
     boost_time: f32,
+    boost_shake: Option<BoostShake>,
     // look controller
     look_yaw_deg: f32,
     look_yaw_velocity: f32,
@@ -445,6 +520,7 @@ impl ChaseCamera {
             impact_shake: Shake::default(),
             speed_ratio: 0.0,
             boost_time: 0.0,
+            boost_shake: None,
             look_yaw_deg: 0.0,
             look_yaw_velocity: 0.0,
             look_yaw_return_rate: 0.0,
@@ -726,6 +802,12 @@ impl ChaseCamera {
         let half_fov = fov * (std::f32::consts::PI / 360.0);
         m.t += m.z() * (distance_scale - (1.0 / half_fov.tan()) * distance_scale);
 
+        if let (Some(shake), true) = (self.boost_shake.as_mut(), self.speed_ratio != 0.0) {
+            let grounded = 1.0 - car.time_in_air.clamp(0.0, 1.0);
+            shake.update(dt, grounded * (self.speed_ratio + temp_fov_boost) * self.speed_ratio * 9.0, 1.0);
+            m = mult(&shake.matrix(), &m);
+        }
+
         self.update_jumping(car, dt);
         let mut impact = car.hardest_impact.max(0.0).sqrt() * 0.0001;
         let mph_abs = car.speed_mph.abs();
@@ -754,6 +836,11 @@ impl ChaseCamera {
         let scaled = 2.0 * ((fov * (std::f32::consts::PI / 360.0)).tan() * 1.2).atan();
         let fov_deg = scaled.clamp(DEG_TO_RAD, 2.792_526_7) * RAD_TO_DEG;
         CameraPose { frame: cam, fov_deg }
+    }
+
+    /// Install the speed shake (the quaternion vector parts of each key of the authored take).
+    pub fn set_boost_shake(&mut self, keys: Vec<[f32; 3]>) {
+        self.boost_shake = Some(BoostShake::new(keys));
     }
 
     pub fn is_looking_back(&self) -> bool {
@@ -859,6 +946,24 @@ mod tests {
         // lags behind the car at first, catches up later
         assert!(first_heading.unwrap() < 0.6 * yaw_target * 0.5 + 0.1 || first_heading.unwrap() < yaw_target);
         assert!((end_heading - yaw_target).abs() < 0.25, "camera did not catch up: {end_heading}");
+    }
+
+    #[test]
+    fn boost_shake_is_small_deterministic_and_off_at_zero_amplitude() {
+        let keys: Vec<[f32; 3]> = (0..60).map(|i| [(i as f32 * 0.3).sin() * 0.002, (i as f32 * 0.2).cos() * 0.002, 0.0]).collect();
+        let run = |amp: f32| {
+            let mut s = BoostShake::new(keys.clone());
+            for _ in 0..90 {
+                s.update(1.0 / 60.0, amp, 1.0);
+            }
+            s.matrix()
+        };
+        assert_eq!(run(5.0), run(5.0));
+        let m = run(9.0);
+        assert!((m.r.z_axis - Vec3::Z).length() < 0.05, "a shake, not a cut: {:?}", m.r);
+        assert!(m.t.length() < 0.5);
+        let still = run(0.0);
+        assert_eq!(still, Frame { r: Mat3::IDENTITY, t: Vec3::ZERO });
     }
 
     #[test]

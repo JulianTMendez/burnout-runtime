@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/platform", "crates/bundle", "crates/bp_texture", "crates/bp_model", "crates/bp_material", "crates/bp_vehicle", "crates/bp_camera", "crates/bp_deform", "crates/bp_world", "crates/collision_bp", "crates/vehicle_sim", "crates/attrib_sys", "crates/assets", "crates/viewer", "crates/renderer", "crates/app", "crates/tools"]
+members = ["crates/platform", "crates/bundle", "crates/bp_texture", "crates/bp_model", "crates/bp_material", "crates/bp_vehicle", "crates/bp_camera", "crates/bp_ice", "crates/bp_deform", "crates/bp_world", "crates/collision_bp", "crates/vehicle_sim", "crates/attrib_sys", "crates/assets", "crates/viewer", "crates/renderer", "crates/app", "crates/tools"]
 
 [workspace.package]
 version = "0.1.0"
@@ -30,6 +30,7 @@ bp_texture = { path = "crates/bp_texture" }
 bp_model = { path = "crates/bp_model" }
 bp_material = { path = "crates/bp_material" }
 bp_camera = { path = "crates/bp_camera" }
+bp_ice = { path = "crates/bp_ice" }
 bp_deform = { path = "crates/bp_deform" }
 bp_vehicle = { path = "crates/bp_vehicle" }
 bp_world = { path = "crates/bp_world" }

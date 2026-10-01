@@ -1,0 +1,8 @@
+[package]
+name = "bp_ice"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+attrib_sys.workspace = true
+thiserror.workspace = true

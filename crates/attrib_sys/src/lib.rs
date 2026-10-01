@@ -147,6 +147,11 @@ impl<'a> Vault<'a> {
         self.collections.iter().find(|c| c.class == class)
     }
 
+    /// `len` bytes of the vault's data block at `at`.
+    pub fn bin(&self, at: usize, len: usize) -> Option<&'a [u8]> {
+        self.bin.get(at..at.checked_add(len)?)
+    }
+
     /// `len` bytes of a collection's packed layout data.
     pub fn layout(&self, c: &Collection, len: usize) -> Option<&'a [u8]> {
         let at = c.layout? as usize;

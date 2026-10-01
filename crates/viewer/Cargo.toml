@@ -8,6 +8,7 @@ name = "bp-viewer"
 path = "src/main.rs"
 
 [dependencies]
+bp_ice.workspace = true
 bp_camera.workspace = true
 assets.workspace = true
 bundle.workspace = true

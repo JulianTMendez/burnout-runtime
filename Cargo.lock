@@ -304,6 +304,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "bp_ice"
+version = "0.1.0"
+dependencies = [
+ "attrib_sys",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "bp_material"
 version = "0.1.0"
 
@@ -2569,7 +2577,9 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "assets",
+ "attrib_sys",
  "bp_deform",
+ "bp_ice",
  "bp_model",
  "bp_texture",
  "bp_vehicle",
@@ -2717,6 +2727,7 @@ dependencies = [
  "assets",
  "bp_camera",
  "bp_deform",
+ "bp_ice",
  "bp_material",
  "bp_model",
  "bp_texture",

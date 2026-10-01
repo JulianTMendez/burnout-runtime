@@ -464,6 +464,25 @@ fn spark_mesh() -> MeshData {
     MeshData { vertices, indices, slots: [Some(WHITE_TEXTURE), None, None, None], cutout: false, blend: false, detail: false }
 }
 
+/// The authored camera takes and their attribute vault from `CAMERAS.BUNDLE`.
+fn load_camera_data(inst: &Install) -> Option<Arc<bp_ice::CameraData>> {
+    let file = inst.file_index("CAMERAS.BUNDLE")?;
+    let takes = *inst.ids_of_type(file, 0x41).ok()?.first()?;
+    let vault = *inst.ids_of_type(file, 0x1c).ok()?.first()?;
+    let take_blob = inst.load(takes, Some(file)).ok()?.main;
+    let vault_main = inst.load(vault, Some(file)).ok()?.main;
+    match bp_ice::CameraData::new(&take_blob, vault_main.to_vec()) {
+        Ok(d) => {
+            tracing::info!("camera takes: {}", d.takes.len());
+            Some(Arc::new(d))
+        }
+        Err(e) => {
+            tracing::warn!("CAMERAS.BUNDLE unreadable: {e}");
+            None
+        }
+    }
+}
+
 /// The vehicle's deformation spec (sensors, tag points, driven points, parts).
 fn load_deform_spec(inst: &Install, vehicle: &str) -> Option<std::sync::Arc<bp_deform::DeformationSpec>> {
     let id = vehicle.strip_prefix("VEH_").and_then(|v| v.strip_suffix("_GR.BIN"))?;
@@ -488,6 +507,14 @@ struct DropCar {
     deform_dirty: bool,
     camera: bp_camera::ChaseCamera,
     cam_pose: Option<bp_camera::CameraPose>,
+    /// Camera pose one fixed step earlier, for blending between steps.
+    cam_prev: Option<bp_camera::CameraPose>,
+    prev_pos: Vec3,
+    prev_rot: glam::Quat,
+    /// Fraction of a fixed step the renderer is past the last simulated one.
+    alpha: f32,
+    look_stick: (f32, f32),
+    look_back: bool,
     time_in_air: f32,
     seen_impact_step: u64,
     body: Vec<Placed>,
@@ -528,7 +555,7 @@ impl DropCar {
             linear_velocity: v,
             speed_mph: mph,
             reverse_gear: sim.gear() == 0 && sim.forward_speed() < -0.5,
-            crashing: false,
+            crashing: self.crash_timer > 0.0,
             abs_drift_scale: drift_scale.map_or(0.0, f32::abs),
             time_in_air: self.time_in_air,
             all_wheels_off_ground: airborne,
@@ -540,7 +567,28 @@ impl DropCar {
         };
         self.camera.stick = stick;
         self.camera.want_lookback = look_back;
+        self.cam_prev = self.cam_pose.or(None);
         self.cam_pose = Some(self.camera.update(&view, dt));
+        if self.cam_prev.is_none() {
+            self.cam_prev = self.cam_pose;
+        }
+    }
+
+    /// Body position and orientation as drawn: blended between the last two fixed steps.
+    fn render_pose(&self) -> (Vec3, glam::Quat) {
+        let a = self.alpha.clamp(0.0, 1.0);
+        (self.prev_pos.lerp(self.sim.pos(), a), self.prev_rot.slerp(self.sim.rot(), a))
+    }
+
+    /// The chase camera as drawn: blended between the last two fixed steps.
+    fn render_camera(&self) -> Option<bp_camera::CameraPose> {
+        let (cur, prev) = (self.cam_pose?, self.cam_prev?);
+        let a = self.alpha.clamp(0.0, 1.0);
+        let q = glam::Quat::from_mat3(&prev.frame.r).slerp(glam::Quat::from_mat3(&cur.frame.r), a);
+        Some(bp_camera::CameraPose {
+            frame: bp_camera::Frame { r: glam::Mat3::from_quat(q), t: prev.frame.t.lerp(cur.frame.t, a) },
+            fov_deg: prev.fov_deg + (cur.fov_deg - prev.fov_deg) * a,
+        })
     }
 
     /// Feed this step's sensor-sphere contacts with the world to the deformation model. Uses the
@@ -685,8 +733,12 @@ impl DropCar {
 
     fn step(&mut self, n: u32) {
         for _ in 0..n {
+            self.prev_pos = self.sim.pos();
+            self.prev_rot = self.sim.rot();
             self.deform_contacts(1.0 / SIM_HZ as f32);
             self.step_once();
+            // the chase camera runs on the same fixed step as the car, as in the original
+            self.update_camera(1.0 / SIM_HZ as f32, self.look_stick, self.look_back);
         }
     }
 
@@ -711,8 +763,8 @@ impl DropCar {
 
     /// Model-to-world matrices of everything the car is made of right now.
     fn placed(&self) -> Vec<Placed> {
-        let sim = &self.sim;
-        let world = Mat4::from_rotation_translation(sim.rot(), sim.pos()) * Mat4::from_translation(Vec3::new(0.0, -self.com_h, 0.0));
+        let (rp, rr) = self.render_pose();
+        let world = Mat4::from_rotation_translation(rr, rp) * Mat4::from_translation(Vec3::new(0.0, -self.com_h, 0.0));
         let frame = self.car_frame();
         let mut out: Vec<Placed> = self
             .body
@@ -736,7 +788,8 @@ impl DropCar {
             return m;
         }
         let sim = &self.sim;
-        let world = Mat4::from_rotation_translation(sim.rot(), sim.pos()) * Mat4::from_translation(Vec3::new(0.0, -self.com_h, 0.0));
+        let (rp, rr) = self.render_pose();
+        let world = Mat4::from_rotation_translation(rr, rp) * Mat4::from_translation(Vec3::new(0.0, -self.com_h, 0.0));
         let w = &self.placements[i];
         let vis = self.deform.as_ref().map(|d| d.wheel_visual(i, self.crash_timer > 0.0)).unwrap_or_default();
         let hub = sim.hub_now(i) + Vec3::Y * self.com_h + vis.shift;
@@ -1124,11 +1177,11 @@ struct App {
 impl App {
     fn camera(&self, aspect: f32) -> (Mat4, Vec3) {
         if self.fly.is_none() && self.chase && self.crash_cam.is_none() {
-            if let Some(pose) = self.drop.as_ref().and_then(|d| d.cam_pose) {
+            if let Some(pose) = self.drop.as_ref().and_then(|d| d.render_camera()) {
                 let eye = pose.frame.t;
                 let view = Mat4::look_to_rh(eye, pose.frame.z(), pose.frame.y());
-                // the authored field of view is horizontal for a 16:9 picture
-                let vfov = 2.0 * ((pose.fov_deg.to_radians() * 0.5).tan() * 9.0 / 16.0).atan();
+                // the authored field of view is horizontal
+                let vfov = 2.0 * ((pose.fov_deg.to_radians() * 0.5).tan() / aspect).atan();
                 return (Mat4::perspective_rh(vfov, aspect, self.orbit.near, self.orbit.far) * view, eye);
             }
         }
@@ -1482,6 +1535,11 @@ impl ApplicationHandler for App {
                 for _ in 0..180 {
                     car.update_camera(1.0 / 60.0, (0.0, 0.0), false);
                 }
+                if let Some(pose) = car.cam_pose {
+                    let rot = glam::Mat3::from_quat(car.sim.rot());
+                    let rel = rot.transpose() * (pose.frame.t - (car.sim.pos() - rot.y_axis * car.com_h));
+                    tracing::info!("camera relative to car (x left, y up, z forward): {:.2?}, fov {:.1}, params {:?}", rel, pose.fov_deg, car.camera.params);
+                }
                 if let Some(d) = &car.deform {
                     tracing::info!("deformation after {} steps: max sensor displacement {:.3} m, chain overruns {}", self.cli.sim_steps, d.max_displacement(), d.chain_overruns);
                 }
@@ -1683,7 +1741,9 @@ impl ApplicationHandler for App {
                     {
                         let k = |c: KeyCode| self.keys.contains(&c);
                         let look = k(KeyCode::KeyE) as i32 as f32 - k(KeyCode::KeyQ) as i32 as f32;
-                        car.update_camera(dt, (look, 0.0), k(KeyCode::KeyB));
+                        car.look_stick = (look, 0.0);
+                        car.look_back = k(KeyCode::KeyB);
+                        car.alpha = car.clock.alpha();
                     }
                     if let Some(cc) = &mut self.crash_cam {
                         cc.t += dt;
@@ -2059,6 +2119,12 @@ fn main() -> Result<()> {
                 }
             }
         }
+        let mut camera = bp_camera::ChaseCamera::new(camera_params);
+        let camera_data = load_camera_data(inst);
+        if let Some(shake) = camera_data.as_deref().and_then(|d| bp_ice::shake_take(d, 2)) {
+            let keys = (0..shake.num_keys(11)).map(|k| [shake.float(bp_ice::el::SHAKE_QUAT_X, k), shake.float(bp_ice::el::SHAKE_QUAT_Y, k), shake.float(bp_ice::el::SHAKE_QUAT_Z, k)]).collect();
+            camera.set_boost_shake(keys);
+        }
         drop = Some(DropCar {
             fx: Vec::new(),
             ik_of_mesh,
@@ -2068,8 +2134,14 @@ fn main() -> Result<()> {
             deform: deform_state,
             crash_timer: 0.0,
             deform_dirty: false,
-            camera: bp_camera::ChaseCamera::new(camera_params),
+            camera,
             cam_pose: None,
+            cam_prev: None,
+            prev_pos: Vec3::ZERO,
+            prev_rot: glam::Quat::IDENTITY,
+            alpha: 1.0,
+            look_stick: (0.0, 0.0),
+            look_back: false,
             time_in_air: 0.0,
             seen_impact_step: u64::MAX,
             body,

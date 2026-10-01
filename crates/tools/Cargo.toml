@@ -36,10 +36,20 @@ name = "bp-texid"
 path = "src/bin/bp_texid.rs"
 
 [[bin]]
+name = "bp-ice"
+path = "src/bin/bp_ice.rs"
+
+[[bin]]
+name = "bp-vault"
+path = "src/bin/bp_vault.rs"
+
+[[bin]]
 name = "bp-skin"
 path = "src/bin/bp_skin.rs"
 
 [dependencies]
+bp_ice.workspace = true
+attrib_sys.workspace = true
 assets.workspace = true
 platform.workspace = true
 bundle.workspace = true
