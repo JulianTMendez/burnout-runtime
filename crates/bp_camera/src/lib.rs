@@ -848,6 +848,116 @@ impl ChaseCamera {
     }
 }
 
+// ------------------------------------------------------------------------------ world collision
+
+/// Keeps the chase camera out of walls: four line tests from the car to the corners of a box at the
+/// near plane push the camera back along the car-to-camera direction; the distance eases back out
+/// afterwards. Follows the behaviour of the original's attached-to-vehicle collision policy.
+#[derive(Debug, Clone)]
+pub struct CameraCollision {
+    max_radius: f32,
+    /// Near plane distance chosen for this frame (the box is also what sets it).
+    pub near: f32,
+    pub desired_near: f32,
+}
+
+const MAX_VIEWPORT_HALF_WIDTH: f32 = 0.6;
+const MAX_VIEWPORT_HALF_HEIGHT: f32 = 0.5;
+const TEST_START_PADDING: f32 = 0.1;
+const TEST_LENGTH_PADDING: f32 = 1.0;
+const FOV_BODGE_DEG: f32 = 2.0;
+const RESOLVE_MIN_DISTANCE: f32 = 0.01;
+const RADIUS_TOLERANCE: f32 = 0.01;
+const RADIUS_EASE: f32 = 0.1;
+
+impl Default for CameraCollision {
+    fn default() -> Self {
+        CameraCollision { max_radius: f32::MAX, near: 0.15, desired_near: 0.15 }
+    }
+}
+
+impl CameraCollision {
+    pub fn reset(&mut self) {
+        self.max_radius = f32::MAX;
+    }
+
+    /// Resolve `cam` against the world. `target` is the point the lines start from (the car);
+    /// `ray(from, to)` returns the nearest hit between the two points as (point, normal facing the
+    /// ray's start). Returns true if the camera was moved.
+    pub fn resolve(&mut self, cam: &mut Frame, fov_deg: f32, aspect: f32, target: Vec3, ray: &dyn Fn(Vec3, Vec3) -> Option<(Vec3, Vec3)>) -> bool {
+        let before = cam.t;
+        let tan_half = ((fov_deg + FOV_BODGE_DEG) * DEG_TO_RAD * 0.5).tan();
+        // the test box at the near plane, shrunk if it would get too big
+        let mut clip = self.desired_near * 2.0;
+        let mut half_w = tan_half * clip;
+        if half_w > MAX_VIEWPORT_HALF_WIDTH {
+            clip *= MAX_VIEWPORT_HALF_WIDTH / half_w;
+            half_w = MAX_VIEWPORT_HALF_WIDTH;
+        }
+        let mut half_h = tan_half / aspect * clip;
+        if half_h > MAX_VIEWPORT_HALF_HEIGHT {
+            clip *= MAX_VIEWPORT_HALF_HEIGHT / half_h;
+            half_h = MAX_VIEWPORT_HALF_HEIGHT;
+        }
+        self.near = clip * 0.5;
+        let corners = [(1.0, 1.0), (-1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)];
+        // line tests, all from the pose the camera has now
+        let forward = cam.z() * clip;
+        let (up, left) = (cam.y() * half_h, cam.x() * half_w);
+        let plane_centre = cam.t + forward;
+        let mut hits: [Option<(Vec3, Vec3)>; 4] = [None; 4];
+        for (i, (sx, sy)) in corners.iter().enumerate() {
+            let off = left * *sx + up * *sy;
+            let (start, end) = (target + off, plane_centre + off);
+            let padded_start = start + (start - target).normalize_or_zero() * TEST_START_PADDING;
+            let padded_end = end + (end - start).normalize_or_zero() * TEST_LENGTH_PADDING;
+            hits[i] = ray(padded_start, padded_end);
+        }
+        // resolution, corner by corner, each against the camera's latest position
+        let mut moved = false;
+        for (i, (sx, sy)) in corners.iter().enumerate() {
+            let Some((hit, normal)) = hits[i] else { continue };
+            let pos = cam.t;
+            let test_point = pos + cam.z() * clip + cam.x() * half_w * *sx + cam.y() * half_h * *sy;
+            let to_target = target - pos;
+            let hit_to_test = test_point - hit;
+            let dist = normal.dot(hit_to_test);
+            if dist.abs() <= 1.192_092_9e-7 {
+                cam.t += normal * RESOLVE_MIN_DISTANCE;
+                moved = true;
+                continue;
+            }
+            if RESOLVE_MIN_DISTANCE <= dist {
+                continue; // the corner is already clear of the surface
+            }
+            let shortfall = RESOLVE_MIN_DISTANCE - dist;
+            let n_dot_v = to_target.dot(normal);
+            let along_test = hit_to_test * (shortfall / dist);
+            let along_vector = to_target * (shortfall / n_dot_v);
+            if n_dot_v.abs() > 1.192_092_9e-7 && n_dot_v > 0.0 && to_target.length_squared() > along_vector.length_squared() {
+                cam.t += along_vector;
+            } else {
+                cam.t += along_test;
+            }
+            moved = true;
+        }
+        // radius smoothing: snap in when a wall pulled the camera closer, ease back out afterwards
+        let old_r = (target - before).length();
+        let new_r = (target - cam.t).length();
+        if old_r > new_r + RADIUS_TOLERANCE && self.max_radius > new_r {
+            self.max_radius = new_r;
+        } else {
+            self.max_radius += (old_r - self.max_radius) * RADIUS_EASE;
+        }
+        if new_r > self.max_radius && new_r > 1e-4 {
+            let scale = (self.max_radius - new_r) / new_r;
+            cam.t += (cam.t - target) * scale;
+            moved = true;
+        }
+        moved
+    }
+}
+
 // ------------------------------------------------------------------------------ tests
 
 #[cfg(test)]
@@ -964,6 +1074,40 @@ mod tests {
         assert!(m.t.length() < 0.5);
         let still = run(0.0);
         assert_eq!(still, Frame { r: Mat3::IDENTITY, t: Vec3::ZERO });
+    }
+
+    #[test]
+    fn camera_collision_pulls_the_camera_in_front_of_a_wall_and_eases_back() {
+        let mut col = CameraCollision::default();
+        let target = Vec3::new(0.0, 0.6, 0.0);
+        // a wall across the road 3 m behind the car (normal facing the car, +z)
+        let wall = |from: Vec3, to: Vec3| -> Option<(Vec3, Vec3)> {
+            let d = to - from;
+            if d.z.abs() < 1e-6 {
+                return None;
+            }
+            let t = (-3.0 - from.z) / d.z;
+            (0.0..=1.0).contains(&t).then(|| (from + d * t, Vec3::Z))
+        };
+        let free = |_: Vec3, _: Vec3| -> Option<(Vec3, Vec3)> { None };
+        let cam_at = || Frame::new(Vec3::X, Vec3::Y, Vec3::Z, Vec3::new(0.0, 1.5, -6.0));
+        // camera looks along +z toward the car; the wall at z = -3 sits between them
+        let mut c = cam_at();
+        assert!(col.resolve(&mut c, 80.0, 16.0 / 9.0, target, &wall));
+        // the test box sits two near-clip distances ahead of the camera and must clear the wall
+        assert!(c.t.z + 0.3 >= -3.0 - 1e-3, "near-plane box must end up on the car side of the wall: {:?}", c.t);
+        assert!(c.t.z > -3.5, "and the camera is close behind it: {:?}", c.t);
+        let pulled = (target - c.t).length();
+        // wall gone: the allowed distance grows back gradually, never jumping
+        let mut last = pulled;
+        for _ in 0..60 {
+            let mut c = cam_at();
+            col.resolve(&mut c, 80.0, 16.0 / 9.0, target, &free);
+            let r = (target - c.t).length();
+            assert!(r >= last - 1e-4 && r - last < 1.0, "radius jumps {last} -> {r}");
+            last = r;
+        }
+        assert!(last > pulled + 2.0, "it eventually returns towards the full distance");
     }
 
     #[test]

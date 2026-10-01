@@ -507,6 +507,9 @@ struct DropCar {
     deform_dirty: bool,
     camera: bp_camera::ChaseCamera,
     cam_pose: Option<bp_camera::CameraPose>,
+    cam_collision: bp_camera::CameraCollision,
+    /// Width / height of the window, for the camera's collision box.
+    aspect: f32,
     /// Camera pose one fixed step earlier, for blending between steps.
     cam_prev: Option<bp_camera::CameraPose>,
     prev_pos: Vec3,
@@ -568,7 +571,22 @@ impl DropCar {
         self.camera.stick = stick;
         self.camera.want_lookback = look_back;
         self.cam_prev = self.cam_pose.or(None);
-        self.cam_pose = Some(self.camera.update(&view, dt));
+        let mut pose = self.camera.update(&view, dt);
+        {
+            // keep the camera out of walls (the original starts its line tests at the car)
+            let ground = &self.ground;
+            let ray = |from: Vec3, to: Vec3| -> Option<(Vec3, Vec3)> {
+                let d = to - from;
+                let len = d.length();
+                if len < 1e-4 {
+                    return None;
+                }
+                ground.raycast(from.to_array(), (d / len).to_array(), len).map(|h| (Vec3::from(h.point), Vec3::from(h.normal)))
+            };
+            let target = origin + Vec3::Y * 0.6;
+            self.cam_collision.resolve(&mut pose.frame, pose.fov_deg, self.aspect, target, &ray);
+        }
+        self.cam_pose = Some(pose);
         if self.cam_prev.is_none() {
             self.cam_prev = self.cam_pose;
         }
@@ -1182,7 +1200,8 @@ impl App {
                 let view = Mat4::look_to_rh(eye, pose.frame.z(), pose.frame.y());
                 // the authored field of view is horizontal
                 let vfov = 2.0 * ((pose.fov_deg.to_radians() * 0.5).tan() / aspect).atan();
-                return (Mat4::perspective_rh(vfov, aspect, self.orbit.near, self.orbit.far) * view, eye);
+                let near = self.drop.as_ref().map_or(self.orbit.near, |d| d.cam_collision.near).max(0.05);
+                return (Mat4::perspective_rh(vfov, aspect, near, self.orbit.far) * view, eye);
             }
         }
         match &self.fly {
@@ -1744,6 +1763,9 @@ impl ApplicationHandler for App {
                         car.look_stick = (look, 0.0);
                         car.look_back = k(KeyCode::KeyB);
                         car.alpha = car.clock.alpha();
+                        if let Some(r) = &self.renderer {
+                            car.aspect = r.aspect();
+                        }
                     }
                     if let Some(cc) = &mut self.crash_cam {
                         cc.t += dt;
@@ -2136,6 +2158,8 @@ fn main() -> Result<()> {
             deform_dirty: false,
             camera,
             cam_pose: None,
+            cam_collision: Default::default(),
+            aspect: 16.0 / 9.0,
             cam_prev: None,
             prev_pos: Vec3::ZERO,
             prev_rot: glam::Quat::IDENTITY,
