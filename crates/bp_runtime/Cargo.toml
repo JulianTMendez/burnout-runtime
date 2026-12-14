@@ -1,0 +1,13 @@
+[package]
+name = "bp_runtime"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+glam.workspace = true
+
+vehicle_sim.workspace = true
+bp_world.workspace = true
+collision_bp.workspace = true
+serde.workspace = true
+serde_json.workspace = true

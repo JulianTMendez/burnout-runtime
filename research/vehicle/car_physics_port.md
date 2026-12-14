@@ -18,7 +18,7 @@ contacts (traction lines, above-ground ray) -> air stats -> slam/shunt -> road n
 | 5 | steering angle and control shaping | simple rate model when no drift model; drift steering via `drift.rs` |
 | 6 | downforce, linear drag | done; surface drag/roughness tables UNKNOWN (treated as zero) |
 | 7 | air behaviour (take-off damping, air ram), water | todo |
-| 8 | connect drift, boost, crash response to the new car | drift + boost connected in `Car::step`; crash response still on the old `Sim` |
+| 8 | connect drift, boost, crash response to the new car | done: drift + boost in `Car::step`; body contacts through the deformation sensors, world crash test, crash update, crash clock and reset (`contact.rs`, `crash_state.rs`, see `crash.md`) |
 | 9 | viewer switch-over | done: `bp-viewer --world --drop-car` now drives the faithful `Car` by default (`--legacy-physics` selects the old placeholder `Sim`); the old `Sim` stays until air behaviour and crash-state physics are ported |
 
 ## Stage 1 notes (STRONG unless marked)
@@ -47,4 +47,4 @@ contacts (traction lines, above-ground ray) -> air stats -> slam/shunt -> road n
 Faithful car: 7.0 m/s after 1 s, 16.9 m/s after 2 s (about 0-100 km/h in 2.8 s), shifts 1 -> 2 at 2.5 s, 3rd by 5 s, 4th by 12 s. Old placeholder: 5.4 m/s after 2 s, first gear for 6 s. The faithful numbers come from the retail static friction (3.1) and the documented drive-torque path; there is no retail reference run to compare against.
 
 ## Still to port
-Air behaviour (take-off damping, air ram), water, slam/shunt/showtime, crash-state physics (the extra impulses while crashing, the crash scrub in the wheel pass), the real surface tables (grip/roughness/drag per surface id), traffic physics.
+Air behaviour (take-off damping, air ram), water, slam/shunt/showtime, car-vs-car contacts and takedowns, the real surface tables (grip/roughness/drag per surface id), traffic physics.

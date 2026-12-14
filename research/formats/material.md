@@ -33,3 +33,32 @@ Known gaps: no wheels (`WHEELS/`), no shader emulation, mip 0 only, no alpha han
 - Road-like shaders 1337901917 and 2393013115 (5 slots) and the pavement shader 3299356349 (colour 512^2 + grain 256^2) carry a grain texture in slot 2; the viewer multiplies slot 1 by slot 2 (x2) with the grain UV scaled x12 (HEURISTIC: the real UV set / tiling constant is undecoded; only one UV set is read). Extra Bgra8 slots on the road shader (2048x512, 512x512) are two-channel normal-like maps, not used.
 - The mottled light-grey ground around the start point is shader 3051074708: ONE 256^2 texture, no grain layer. It is drawn as authored here; if the original looks different there, the difference is a missing shader input (lightmap or constant) rather than a wrong texture.
 - Debug env vars in `bp-viewer`: `BP_SHADER_TINT=1` flat-colours meshes by shader id (prints the table), `BP_BIG_MESHES=1` prints meshes over 100 m, `BP_DUMP_MATERIALS=1` prints materials.
+
+
+## Material constants and what the vehicle slots are (2026-10-01; from the decomp + verified on CARBB1GT)
+Source: the decomp's `CgsMaterialResourceType::FixUp`, `ShaderConstantsInternal` and `ShaderConstantHashTable`, checked against the car's real material blocks.
+
+**Block layout (retail PC, offsets from the block start, 32-bit).** Header: `+0x00` technique table, `+0x09` sampler count (s8), `+0x0C` samplers (20 bytes each, first word a name pointer), `+0x10` / `+0x14` / `+0x18` pointers to shader-constant blocks. A constant block is `{count, sizes[], data[], name_hashes[], handles}`: `sizes[i]` in float4s, `data[i]` points at the values, `name_hashes[i]` is the constant's hash. `bp_material::constants` reads them (STRONG on all CARBB1GT materials seen).
+
+**Constant name hash (CONFIRMED).** `hash = ~crc32(name)`. Names are not in the data (the shader resources' hash tables are filled with `0xCDCDCDCD`), but the shader programs keep their parameter names as strings; hashing every string in `SHADERS.BNDL` matched five constants exactly:
+
+| hash | name | values on the CARBB1GT trim / glass |
+|---|---|---|
+| `f6e27caa` | `materialDiffuse` | trim (0.451, 0.451, 0.451, 1) / glass (0.038, 0.352, 0.054, 1) |
+| `3859100b` | `g_fresnelRanges` | (1, 2, 0.25, 1.4) / (0, 0, 0.3, 1) |
+| `aaed5004` | `g_reflectConstants` | (120, 2, 0.4, 2) / (300, 1, 1.4, 2) |
+| `110943f5` | `g_specularConstants` | (0.95, 10, 1, 1) / - |
+| `ffbbabe6` | `g_scratchFresnelRanges` | (1.8, 2, 0, 0.2) / - |
+
+Engine-wide constants are set per frame by name from `BrnRendererModule` (e.g. slot 20 `g_paintColour`, 21 `g_pearlescentColour`, 24 `g_selfIlluminationMask`, 30-32 glass fracture); the paint colour is therefore NOT in the material but comes from the car's colour palette (`GetPaintColours()`), which the viewer still replaces with `--paint`.
+
+**Vehicle materials, checked in the viewer by isolating each shader (`BP_ONLY_SHADER=<id>`):**
+- Shader 1801200557 (trim, shut lines): sampler 0 is a **normal map** (red/cyan, mean 0.5), sampler 1 a dirt layer. Drawn as the flat `materialDiffuse` (silver-grey); read as a colour, the normal map drew the pale teal seams.
+- Shader 1587809075 (window glass): sampler 0 is a grey layer with defroster lines, alpha about 0.9. Drawn as a transmissive tint (destination x `mix(1, materialDiffuse, alpha)`), which keeps the interior visible behind the glass. APPROXIMATION: reflection and Fresnel (`g_reflectConstants`, `g_fresnelRanges` and a reflection sampler) are GPU shader code and are not emulated, so the glass has no sky reflection.
+- Shader 427607265 / 2578703556 (lights): sampler 0 is the lights atlas (diffuse in RGB, cut-out in alpha), sampler 1 a normal map, sampler 2 an emissive mask (R/G/B mark brake / always-on / reverse lamps, matching the `g_selfIlluminationMask` channels).
+- Debug: `BP_ONLY_SHADER=<id>` draws only that shader's vehicle meshes textured and everything else black; `BP_SHADER_TINT=1` now also tints vehicles per shader.
+
+**Paint, trim and glass as the console draws them (checked against a retail screenshot of the same car):**
+- The paint shader (1459396746) takes its body colour as `lerp(paint mix, DiffuseTextureSampler.rgb, DiffuseTextureSampler.a)`. The shipped sampler-0 texture (`0x09a4bb9c`) is a UV-layout template at alpha 180/255 with the opaque plate logo, so read literally it turns the whole body into the template (dark, with a carbon-like weave). The viewer clears the translucent texels (plain paint) and keeps the opaque ones (the plate). The real livery layer, chosen per car in the livery screen, is not decoded (liveries are separate car ids, `BrnProgressionLiveryData`).
+- Trim / shut-line strips (shader 1801200557, no texture in its pixel shader) lie in front of the paint; drawn as is they show as silver strips along every panel edge, which the console does not show. They are drawn `TRIM_PUSH_BACK_M` (0.1 m, `BP_TRIM_PUSH` overrides) further along the view ray, depth only. The cause on the console is not established; the push-back reproduces the look.
+- `vFace` of the translated pixel shaders is now the D3D sense (clockwise front). It was inverted: the retail glass shader draws its front face as 30 % black and the back face with the reflection, which made the windows bright yellow-green, and double-sided world meshes (grass tops, foliage) were lit from the wrong side.

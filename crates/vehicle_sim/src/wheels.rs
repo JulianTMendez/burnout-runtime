@@ -33,6 +33,10 @@ pub struct WheelDyn {
     pub inv_inertia: f32,
     /// Wheel locked by the handbrake: does not spin.
     pub locked: bool,
+    /// The wheel is being twisted off by a crash (`Wheel::Twist`, mu8State 1). UpdateVelocity and
+    /// ApplyFrictionReaction test `mu8State == eWheelInertiaTypeLocked`, and that value is also 1, so a twisting
+    /// wheel is held at zero spin like a locked one (Wheel.cpp:450, :565; Wheel.h:53, :174).
+    pub twisted: bool,
     /// Visual rotation angle, wrapped to [-pi, pi).
     pub rotation: f32,
     pub broken_adhesion: bool,
@@ -88,7 +92,7 @@ impl WheelDyn {
         } else {
             result = result.max(max_angular_velocity);
         }
-        if self.locked {
+        if self.locked || self.twisted {
             result = 0.0;
         }
         self.omega = result;
@@ -105,7 +109,7 @@ impl WheelDyn {
         if (self.omega - rolling >= 0.0) != (new_omega - rolling >= 0.0) {
             new_omega = rolling;
         }
-        if self.locked {
+        if self.locked || self.twisted {
             new_omega = 0.0;
         }
         self.omega = new_omega;
@@ -251,6 +255,21 @@ mod tests {
     }
 
     #[test]
+    fn a_twisting_wheel_is_held_at_zero_spin_like_a_locked_one() {
+        let mut w = WheelDyn::new();
+        w.omega = 40.0;
+        w.twisted = true;
+        w.torque = 500.0;
+        w.update_velocity(1.0 / 60.0, 1000.0, 0.0, BRAKE_CAPACITY_SCALE, BRAKE_DECEL_SCALE, false, false);
+        assert_eq!(w.omega, 0.0);
+        w.apply_friction_reaction(300.0, 20.0, 0.325, 1.0 / 60.0);
+        assert_eq!(w.omega, 0.0);
+        w.twisted = false;
+        w.apply_friction_reaction(300.0, 20.0, 0.325, 1.0 / 60.0);
+        assert!(w.omega != 0.0);
+    }
+
+    #[test]
     fn engine_torque_spins_the_wheel_up_through_its_inertia() {
         let mut w = WheelDyn::new();
         w.torque = 300.0;
@@ -304,5 +323,25 @@ mod tests {
         handle_wheel_pair_friction(&mut body, [w0, w1], Vec3::Z, 0.0, 1.0 / 60.0, true, false, false, -0.2, -0.055, 1.0);
         body.calculate_new_velocity(1.0 / 60.0);
         assert!(body.lin.x < 3.0, "sideways speed not reduced: {}", body.lin.x);
+    }
+
+    #[test]
+    fn friction_cone_is_tested_at_static_mu_and_rescaled_to_dynamic_mu() {
+        // Static 2.0 decides the cone is exceeded; the force is then capped at dynamic 1.0 * (N + downforce).
+        let mut tyre = TyreParams::placeholder_front();
+        tyre.static_mu = 2.0;
+        tyre.dynamic_mu = 1.0;
+        let mut body = Body::new(1360.0, Vec3::new(0.9, 0.6, 2.3), Vec3::new(0.0, 0.7, 0.0));
+        let mut d0 = WheelDyn::new();
+        let mut d1 = WheelDyn::new();
+        // 32.5 m/s of surface speed against a standing car: a huge longitudinal slip
+        d0.omega = 100.0;
+        d1.omega = 100.0;
+        let (w0, w1) = (fw(&mut d0, &tyre, -0.79), fw(&mut d1, &tyre, 0.79));
+        handle_wheel_pair_friction(&mut body, [w0, w1], Vec3::Z, 0.0, 1.0 / 60.0, true, false, false, -0.2, -0.055, 1.0);
+        let load = 340.0 * GRAVITY;
+        let total = d0.force_long.hypot(d0.force_lat);
+        assert!(d0.broken_adhesion);
+        assert!((total - tyre.dynamic_mu * load).abs() < 0.05, "{total}");
     }
 }

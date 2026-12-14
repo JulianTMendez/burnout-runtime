@@ -112,6 +112,25 @@ fn main() -> Result<()> {
                 let top: Vec<String> = v.iter().take(6).map(|(b, n)| format!("{b:02x}:{n}")).collect();
                 println!("{name}: {} distinct; top {}", m.len(), top.join(" "));
             }
+            // candidate positions of the 6-bit surface id (tag >> 4 & 0x3F) in the two halves of the record's words
+            let mut hyp: Vec<(&str, BTreeMap<u32, usize>)> = vec![("props>>4 (low half)", BTreeMap::new()), ("props>>20 (high half)", BTreeMap::new()), ("tail u16 lo >>4", BTreeMap::new()), ("tail u16 hi >>4", BTreeMap::new())];
+            for l in &lists {
+                for s in &l.soups {
+                    for p in &s.polys {
+                        let t = u32::from_le_bytes(p.tail);
+                        *hyp[0].1.entry((p.props >> 4) & 0x3F).or_default() += 1;
+                        *hyp[1].1.entry((p.props >> 20) & 0x3F).or_default() += 1;
+                        *hyp[2].1.entry((t >> 4) & 0x3F).or_default() += 1;
+                        *hyp[3].1.entry((t >> 20) & 0x3F).or_default() += 1;
+                    }
+                }
+            }
+            for (name, m) in &hyp {
+                let mut v: Vec<_> = m.iter().collect();
+                v.sort_by(|a, b| b.1.cmp(a.1));
+                let top: Vec<String> = v.iter().take(10).map(|(b, n)| format!("{b}:{n}")).collect();
+                println!("surface id as {name}: {} distinct; top {}", m.len(), top.join(" "));
+            }
             let mut top: Vec<_> = props.iter().collect();
             top.sort_by(|a, b| b.1.cmp(a.1));
             println!("distinct props words: {}; top:", props.len());

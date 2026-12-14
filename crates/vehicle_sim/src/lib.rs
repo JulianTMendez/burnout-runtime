@@ -12,15 +12,30 @@
 //!
 //! Coordinates: y up, x = up x forward, z forward. The body origin is the centre of mass.
 
+pub mod aftertouch;
 pub mod any_car;
 pub mod body;
+pub mod dynamic_contact;
+pub mod fleet;
+pub mod collision_result;
+pub mod vehicle_damage;
 pub mod boost;
+pub mod boost_meter;
+pub mod boost_rotations;
+pub mod stunts;
+pub mod surface;
 pub mod car;
+pub mod contact;
 pub mod crash;
+pub mod crash_state;
 pub mod drift;
 pub mod engine;
+pub mod freezing;
 pub mod wheels;
 pub mod suspension;
+pub mod validate;
+pub mod spikes;
+pub mod speedbreaker;
 
 use boost::{BoostContext, BoostParams, BoostState};
 use drift::{DriftContext, DriftControls, DriftParams, DriftState, Motion, MPS_TO_MPH};
@@ -1213,3 +1228,7 @@ mod tests {
         assert_eq!(run(), run());
     }
 }
+
+pub mod traffic_contact;
+pub mod race_car_contact;
+pub mod takedown;

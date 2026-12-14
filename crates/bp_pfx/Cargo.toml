@@ -1,0 +1,10 @@
+[package]
+name = "bp_pfx"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bundle.workspace = true
+attrib_sys.workspace = true
+bp_ice.workspace = true
+thiserror.workspace = true

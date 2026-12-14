@@ -1,0 +1,10 @@
+[package]
+name = "bp_spark"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+glam.workspace = true
+bundle.workspace = true
+attrib_sys.workspace = true
+bp_ice.workspace = true

@@ -7,3 +7,4 @@ edition.workspace = true
 bundle.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+glam.workspace = true

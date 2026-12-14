@@ -1,4 +1,4 @@
-//! Burnout texture resource (bundle type 0x00): 32-byte main-block header plus
+//! Burnout texture resource (bundle type 0x00): 32-byte retail or 48-byte converted x64 header plus
 //! pixel data in the gfx-sys block. Layout evidence: research/formats/texture.md.
 //!
 //! Header (little-endian u32 words), retail PC:
@@ -11,7 +11,7 @@
 
 #[derive(Debug, thiserror::Error)]
 pub enum TextureError {
-    #[error("texture header must be 32 bytes, got {0}")]
+    #[error("texture header must be 32 or 48 bytes, got {0}")]
     BadHeader(usize),
     #[error("unsupported texture format {0:#x}")]
     UnsupportedFormat(u32),
@@ -62,17 +62,22 @@ pub struct TextureHeader {
 
 impl TextureHeader {
     pub fn parse(main: &[u8]) -> Result<Self, TextureError> {
-        if main.len() != 32 {
+        if !matches!(main.len(), 32 | 48) {
             return Err(TextureError::BadHeader(main.len()));
         }
         let w = |i: usize| u32::from_le_bytes(main[i * 4..i * 4 + 4].try_into().unwrap());
+        // Converted decomp data serialises renderengine::Texture x64, 16-byte aligned.
+        // tex_transcode.py: format@0x1c, dimensions@0x20, mips@0x25, flags@0x26.
+        let native64 = main.len() == 48;
+        let dimensions = w(if native64 { 8 } else { 5 });
+        let options = w(if native64 { 9 } else { 6 });
         let hdr = TextureHeader {
-            format: Format::from_word(w(4))?,
-            width: w(5) & 0xFFFF,
-            height: w(5) >> 16,
-            mip_count: (w(6) >> 8) & 0xFF,
-            cube: (w(6) >> 16) & 0xFF == 1,
-            unknown_w3: w(3),
+            format: Format::from_word(w(if native64 { 7 } else { 4 }))?,
+            width: dimensions & 0xFFFF,
+            height: dimensions >> 16,
+            mip_count: (options >> 8) & 0xFF,
+            cube: (options >> 16) & 0xFF == 1,
+            unknown_w3: w(if native64 { 6 } else { 3 }),
         };
         if hdr.width == 0 || hdr.height == 0 {
             return Err(TextureError::Empty);
@@ -91,11 +96,35 @@ impl TextureHeader {
         t * faces
     }
 
+    /// Byte ranges of the first face's mip levels in the pixel data, assuming they are packed one after another with
+    /// no padding (the stored layout `bp-tex --audit` checks); None for cube maps or data too short for the chain.
+    pub fn mip_ranges(&self, pixels: &[u8]) -> Option<Vec<std::ops::Range<usize>>> {
+        if self.cube || pixels.len() < self.packed_chain_size() {
+            return None;
+        }
+        let mut start = 0;
+        Some(
+            (0..self.mip_count.max(1))
+                .map(|i| {
+                    let n = self.format.level_size(self.width >> i, self.height >> i);
+                    start += n;
+                    start - n..start
+                })
+                .collect(),
+        )
+    }
+
     /// Decode mip 0 of the first face to RGBA8.
     pub fn decode_mip0(&self, pixels: &[u8]) -> Result<Vec<u8>, TextureError> {
-        let need = self.format.level_size(self.width, self.height);
+        self.decode_level(pixels, self.width, self.height)
+    }
+
+    /// Decode one `width` x `height` level whose data starts at `pixels[0]` to RGBA8.
+    pub fn decode_level(&self, pixels: &[u8], width: u32, height: u32) -> Result<Vec<u8>, TextureError> {
+        let (width, height) = (width.max(1), height.max(1));
+        let need = self.format.level_size(width, height);
         let data = pixels.get(..need).ok_or(TextureError::ShortData { need, have: pixels.len() })?;
-        let (w, h) = (self.width as usize, self.height as usize);
+        let (w, h) = (width as usize, height as usize);
         let mut out = vec![0u8; w * h * 4];
         match self.format {
             Format::Bgra8 => {
@@ -194,6 +223,22 @@ fn decode_bc3_alpha(b: &[u8]) -> [u8; 16] {
         *o = pal[((bits >> (3 * i)) & 7) as usize];
     }
     out
+}
+
+#[cfg(test)]
+mod converted_header_tests {
+    use super::*;
+    #[test]
+    fn converted_x64_texture_header_matches_the_retail_pixel_layout() {
+        let mut bytes = [0u8; 48];
+        bytes[0x1c..0x20].copy_from_slice(&0x35545844u32.to_le_bytes());
+        bytes[0x20..0x22].copy_from_slice(&128u16.to_le_bytes());
+        bytes[0x22..0x24].copy_from_slice(&64u16.to_le_bytes());
+        bytes[0x24] = 1;
+        bytes[0x25] = 8;
+        let h = TextureHeader::parse(&bytes).unwrap();
+        assert_eq!((h.width, h.height, h.mip_count, h.format, h.cube), (128, 64, 8, Format::Bc3, false));
+    }
 }
 
 #[cfg(test)]

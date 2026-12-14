@@ -1,13 +1,16 @@
 //! The crash replay camera: after a hard hit the game plays an authored ICE camera take
 //! ("HardStopF(L)", "Crash_SpringTop", ...) chosen from the crash's direction and energy, anchored
 //! to the car and to the frozen *impact space*, slows the simulation to a crawl as the take asks,
-//! and eases back to the chase camera when the crash window ends.
+//! and eases back to the chase camera when the car stops crashing.
 //!
 //! Follows the behaviour of the original's crash arbitrator state, hard-stop moment, shot
 //! selector, key-animation controller, inertia and shake stages. Confidence: STRONG for take
 //! evaluation, shot selection and the slow-motion/blend/lag/shake data (all read from the retail
 //! `CAMERAS.BUNDLE`); LIKELY where marked (shot validity test, crash-window length handling).
 
+use crate::fx::CameraFx;
+use crate::gyro::{TumbleInput, TumbleSubType, Tumbling};
+use crate::impact_slomo::{GroundTest, ImpactSlomoController, SlomoFrame};
 use crate::{mult, orthonormalize, slerp_frame, sine_lerp, CameraPose, Frame, DEG_TO_RAD, RAD_TO_DEG};
 use bp_ice::{el, CameraData, Sample, ShotRef};
 use glam::{Mat3, Quat, Vec3};
@@ -147,27 +150,6 @@ impl ShotSelector {
         if index < SHOT_LIST_SIZE {
             self.last_used[group_index(group)][index] = self.time_id;
         }
-    }
-
-    /// Every suitable shot of `group`, best first (same ranking as `crash_shot`, then by recency).
-    pub fn ranked_shots(&self, data: &CameraData, event_flags: u32, group: CrashType, preferred: u32) -> Vec<(usize, ShotRef)> {
-        let shots = data.group(crash_group_name(group));
-        let mut out: Vec<(i32, i32, i32, usize, ShotRef)> = Vec::new();
-        for (i, shot) in shots.iter().enumerate() {
-            if shot.class != bp_ice::CLASS_ICEANIM {
-                continue;
-            }
-            let Some(layout) = data.layout_of(shot.key, 16) else { continue };
-            let word = |k: usize| u32::from_le_bytes(layout[k * 4..k * 4 + 4].try_into().unwrap());
-            let (suitable, props) = (word(0), word(1));
-            let event_suit = bits(suitable & event_flags);
-            if event_suit == 0 {
-                continue;
-            }
-            out.push((-event_suit, -bits(props & preferred), self.last_used[group_index(group)].get(i).copied().unwrap_or(0), i, *shot));
-        }
-        out.sort_by_key(|e| (e.0, e.1, e.2, e.3));
-        out.into_iter().map(|e| (e.3, e.4)).collect()
     }
 
     /// The best shot of `group` for the crash events, honouring property preferences / exclusions.
@@ -316,6 +298,9 @@ enum State {
     Active,
     /// The crash is over: the chase camera for half a second, then a blend.
     AfterCrash(f32),
+    /// A low-energy hard stop after the crash ended: its take keeps the picture until the take ends
+    /// (`ArbStateCrashing` E_STATE_AFTERCRASH_SLOW, "hold the moment's camera a moment longer").
+    AfterSlow,
     Returning(f32),
 }
 
@@ -341,7 +326,20 @@ pub struct CrashInput<'a> {
     /// Set on the first frame of a crash.
     pub hit: Option<HitInfo>,
     pub car: Frame,
+    /// The car's linear velocity (m/s).
+    pub car_velocity: Vec3,
     pub car_up_ground_normal: Option<Vec3>,
+    /// The car's above-ground test this frame (`RaceCarState::mAboveGroundTestResult`): the impact slow motion's
+    /// airborne test (`ImpactSlomoController::Update`, BehaviourBystanderCamImpactControllers.cpp:109).
+    pub ground_test: GroundTest,
+    /// The event mode owns the sim clock (`meEventType` 0 or 3, or `mbImpactTimeActive`): the impact slow motion stays off
+    /// (BrnArbStateCrashing.cpp:400-404).
+    pub event_owns_timing: bool,
+    /// The other car of a car-vs-car crash (the take's car 2); None against the world.
+    pub other_car: Option<Frame>,
+    /// The car that took the player down (its frame) while the player is the victim of a takedown; the "taken down"
+    /// ICE camera (`mTakenDownCam`, group "575796") films the player from it.
+    pub killer: Option<Frame>,
     pub max_speed_mph: f32,
     pub half_extents: Vec3,
     pub gameplay: CameraPose,
@@ -355,12 +353,23 @@ pub struct CrashOutput {
     pub pose: CameraPose,
     /// Requested simulation speed (1 = real time).
     pub sim_time_scale: f32,
+    /// What the camera asks of the post-fx: the take's depth of field and motion blur, blended away as the chase
+    /// camera takes over again.
+    pub fx: CameraFx,
 }
 
+/// `DirectorResourceManager::GetTakendown()`.
+pub const TAKENDOWN_GROUP: &str = "575796";
+/// `KF_CRASH_TIME_WINDOW` (BrnMainDirector.cpp:174): GameState::mfCrashTimeRemaining, counted down by the sim
+/// step while crashing. At 1 s or less the director stops cutting (BrnArbStateCrashing.cpp:977); it does not end the
+/// crash, which lasts while the car is crashing (BrnMainDirector.cpp:2906 mbCrashActive).
 const CRASH_TIME_WINDOW: f32 = 6.0;
+const KF_NO_CUT_CRASH_TIME_REMAINING: f32 = 1.0;
 const AFTERCRASH_TIME: f32 = 0.5;
 const RETURN_TIME: f32 = 1.0;
 const MIN_SIM_TIME_SCALE: f32 = 0.005;
+/// `KF_MAX_DOT_PRODUCT_FOR_HARD_STOP`: cos(55 degrees), the least the car's up axis may point up for the hard-stop moment.
+const HARD_STOP_MIN_UP: f32 = 0.573_576_45;
 const CRASHES_BEFORE_ULTRA_SLOMO: u32 = 3;
 
 pub struct CrashDirector {
@@ -375,8 +384,23 @@ pub struct CrashDirector {
     high_energy_world_crashes: u32,
     rng: crate::Rng,
     last_pose: Option<CameraPose>,
+    last_fx: CameraFx,
+    /// The tumbling moments the crash state registers: lead (running) and trucking side (inhibited until the first
+    /// cannot be switched to), and which one runs.
+    tumble: [Tumbling; 2],
+    tumble_active: usize,
+    /// The bystander moment (weight 0.1 like the tumbling ones): it films every third crash once the hard-stop shot is over.
+    bystander: Option<crate::bystander::BystanderCam>,
+    taken_down_cam: Option<crate::shot_player::ShotPlayer>,
+    crash_count: u32,
     was_crashing: bool,
     impact_seeded: bool,
+    /// The impact slow motion (`ArbStateCrashing::mImpactSlomoController`), fed every frame by `update`.
+    slomo: ImpactSlomoController,
+    /// The crash's selected moment is the hard stop: a hard-stop shot was allocated when the crash began.
+    hard_stop_selected: bool,
+    /// The sim time scale the impact slow motion wrote this frame, or None if it left the scale alone.
+    slomo_scale: Option<f32>,
     pub enabled: bool,
     /// What the last shot selection did (for logs and tests).
     pub debug: String,
@@ -396,11 +420,28 @@ impl CrashDirector {
             high_energy_world_crashes: 0,
             rng: crate::Rng::new(0x0123_4567_89AB),
             last_pose: None,
+            last_fx: CameraFx::default(),
+            tumble: [Tumbling::new(TumbleSubType::Lead, 0x7E57), Tumbling::new(TumbleSubType::TruckingSide, 0xBEEF)],
+            tumble_active: 0,
+            bystander: None,
+            taken_down_cam: None,
+            crash_count: 0,
             was_crashing: false,
             impact_seeded: false,
+            slomo: ImpactSlomoController::new(),
+            hard_stop_selected: false,
+            slomo_scale: None,
             enabled: true,
             debug: String::new(),
         }
+    }
+
+    /// Return the director immediately to idle (used after time rewind restores a pre-crash state).
+    pub fn reset(&mut self) {
+        let enabled = self.enabled;
+        let data = self.data.clone();
+        *self = Self::new(data);
+        self.enabled = enabled;
     }
 
     /// The frozen frame the take's "impact space" refers to: the car's heading on the ground,
@@ -425,7 +466,7 @@ impl CrashDirector {
     fn spaces(&self, inp: &CrashInput) -> Spaces {
         let fwd = inp.car.z();
         let flat = Vec3::new(inp.car.t.x + fwd.x, inp.car.t.y, inp.car.t.z + fwd.z);
-        Spaces { car: inp.car, car2: inp.car, impact: self.impact, heading: create_look_at(inp.car.t, flat), gameplay: inp.gameplay.frame }
+        Spaces { car: inp.car, car2: inp.other_car.unwrap_or(inp.car), impact: self.impact, heading: create_look_at(inp.car.t, flat), gameplay: inp.gameplay.frame }
     }
 
     /// Does the shot's first frame see the car? (The original fails shots whose camera is inside
@@ -457,16 +498,31 @@ impl CrashDirector {
         self.crash_type = classify_crash(hit.speed_mph, inp.max_speed_mph);
         self.crash_time = CRASH_TIME_WINDOW;
         self.state = State::Active;
-        self.start_shot(inp);
-        // every third fast crash into the world is played in extreme slow motion
-        if self.crash_type == CrashType::High && self.analysis.flags & ev::WORLD_IMPACT != 0 {
-            if self.high_energy_world_crashes % CRASHES_BEFORE_ULTRA_SLOMO == 0 {
-                let scale = self.rng.float(0.005, 0.01);
-                if let Some(p) = self.playing.as_mut() {
-                    p.ultra_slomo = Some(scale);
+        self.crash_count += 1;
+        self.bystander = (self.crash_count % 3 == 0).then(|| {
+            let params = if hit.vs_wall { crate::bystander::BystanderParams::far() } else { crate::bystander::BystanderParams::close() };
+            crate::bystander::BystanderCam::new(params, 0xB157_A4D0 + self.crash_count as u64)
+        });
+        // the hard-stop moment only takes a crash that starts with the car upright (within 55 degrees of level); a car
+        // already tipped over is left to the tumbling moments
+        // ArbStateCrashing PREPARING arm: both impact controllers start clean (BrnArbStateCrashing.cpp:787)
+        self.slomo.construct();
+        self.hard_stop_selected = false;
+        self.playing = None;
+        if inp.car.y().y > HARD_STOP_MIN_UP {
+            self.start_shot(inp);
+            // every third high-energy world hard stop rolls the ultra slow-motion scale. The counter only moves on
+            // allocated hard stops (BrnMomentHardStop.cpp:336-352, SEARCHING); the console's event-mode word (-1) is
+            // not in CrashInput, so that test is not made here (UNCERTAIN).
+            if self.crash_type == CrashType::High && self.analysis.flags & ev::WORLD_IMPACT != 0 {
+                if self.high_energy_world_crashes % CRASHES_BEFORE_ULTRA_SLOMO == 0 {
+                    let scale = self.rng.float(0.005, 0.01);
+                    if let Some(p) = self.playing.as_mut() {
+                        p.ultra_slomo = Some(scale);
+                    }
                 }
+                self.high_energy_world_crashes += 1;
             }
-            self.high_energy_world_crashes += 1;
         }
     }
 
@@ -477,14 +533,9 @@ impl CrashDirector {
         let b = self.selector.crash_shot(&self.data, self.analysis.flags, self.crash_type, 0, 0, prop::TOP_DOWN);
         self.playing = None;
         self.debug = format!("flags {:#x} type {:?} left {} a {:?} b {:?}", self.analysis.flags, self.crash_type, self.analysis.suggest_left_of_line, a.map(|x| x.0), b.map(|x| x.0));
-        // the original falls back to other camera kinds when both shots are unusable; here the
-        // next best suitable shots are tried instead
-        let mut candidates: Vec<(usize, ShotRef)> = [a, b].into_iter().flatten().collect();
-        for c in self.selector.ranked_shots(&self.data, self.analysis.flags, self.crash_type, preferred_a) {
-            if !candidates.iter().any(|x| x.0 == c.0) {
-                candidates.push(c);
-            }
-        }
+        // BrnMomentHardStop FOUND_PREPARING: A is taken when it can switch to, else B. When both have
+        // failed the moment releases (no third shot is tried); the tumbling moments then fill the crash.
+        let candidates: Vec<(usize, ShotRef)> = [a, b].into_iter().flatten().collect();
         for (idx, shot) in candidates {
             let Some(take) = self.data.take_of(shot) else { continue };
             if !self.shot_is_valid(take, inp, &spaces) {
@@ -493,7 +544,7 @@ impl CrashDirector {
                 continue;
             }
             self.debug += &format!(" | playing {idx} ({})", take.name);
-            self.selector.mark_used(self.crash_type, idx);
+            self.hard_stop_selected = true;
             self.playing = Some(Playing {
                 guid: take.guid,
                 group: self.crash_type,
@@ -519,6 +570,7 @@ impl CrashDirector {
         if !self.enabled {
             self.state = State::Idle;
             self.playing = None;
+            self.slomo_scale = None;
             return None;
         }
         if rising && self.state == State::Idle {
@@ -526,25 +578,45 @@ impl CrashDirector {
                 self.begin_crash(hit, inp);
             }
         }
+        // the crash lasts while the car is crashing (BrnMainDirector.cpp:2906 mbCrashActive); the 6 s window only
+        // stops the director cutting (see CRASH_TIME_WINDOW)
+        if self.state == State::Active && !inp.crashing {
+            self.end_crash();
+        }
+        // ArbStateCrashing::ApplySlomoAndShake (BrnArbStateCrashing.cpp:379-416), run from the ACTIVE arm (:797, :1008).
+        // The velocity journal is fed every frame (VehicleTracker::Update, BrnDirectorVehicleTracker.cpp:169-181).
+        let slomo = self.slomo.update(&SlomoFrame {
+            velocity: inp.car_velocity,
+            dt: inp.dt_game,
+            ground: inp.ground_test,
+            active: self.state == State::Active,
+            crash_type: self.crash_type,
+            hard_stop: self.hard_stop_selected,
+            event_owns_timing: inp.event_owns_timing,
+        });
+        self.slomo_scale = slomo.time_scale;
         match self.state {
             State::Idle => None,
             State::Active => {
                 self.crash_time -= inp.dt_sim;
-                if !inp.crashing || self.crash_time <= 0.0 {
-                    self.state = State::AfterCrash(0.0);
-                    self.playing = None;
-                    return self.update(inp);
-                }
                 // a finished take hands the picture back to the chase camera: the hard-stop shots are
                 // only chosen on the first frame of a crash
                 if self.playing.as_ref().is_some_and(|p| p.timer >= p.length) {
                     self.playing = None;
                     self.last_pose = None;
                 }
-                let out = self.play(inp);
+                let out = if self.playing.is_some() { self.play(inp) } else { self.tumble(inp) };
+                // a live taken-down camera wins over whatever the moments produced
+                let out = self.taken_down(inp).or(out);
+                // the slow motion's write lands after the take has set its own scale (BrnArbStateCrashing.cpp:1008)
+                let out = match (out, self.slomo_scale) {
+                    (Some(o), Some(s)) => Some(CrashOutput { sim_time_scale: s, ..o }),
+                    (o, _) => o,
+                };
                 match out {
                     Some(o) => {
                         self.last_pose = Some(o.pose);
+                        self.last_fx = o.fx;
                         Some(o)
                     }
                     // no usable shot: the chase camera keeps the picture
@@ -554,21 +626,104 @@ impl CrashDirector {
             State::AfterCrash(t) => {
                 let t = t + inp.dt_game;
                 self.state = if t > AFTERCRASH_TIME { State::Returning(0.0) } else { State::AfterCrash(t) };
-                Some(CrashOutput { pose: inp.gameplay, sim_time_scale: 1.0 })
+                Some(CrashOutput { pose: inp.gameplay, sim_time_scale: 1.0, fx: CameraFx::default() })
             }
-            State::Returning(t) => {
-                let t = t + inp.dt_game;
-                if t >= RETURN_TIME || self.last_pose.is_none() {
-                    self.state = State::Idle;
-                    self.last_pose = None;
-                    return None;
+            State::AfterSlow => {
+                if self.playing.as_ref().is_some_and(|p| p.timer >= p.length) {
+                    self.playing = None;
                 }
-                self.state = State::Returning(t);
-                let from = self.last_pose?;
-                let k = sine_lerp(0.0, 1.0, t / RETURN_TIME);
-                Some(CrashOutput { pose: blend_poses(&from, &inp.gameplay, k), sim_time_scale: 1.0 })
+                match self.play(inp) {
+                    Some(o) => {
+                        self.last_pose = Some(o.pose);
+                        self.last_fx = o.fx;
+                        Some(o)
+                    }
+                    // the take has ended: blend back to the chase camera
+                    None => {
+                        self.state = State::Returning(0.0);
+                        self.returning(inp, 0.0)
+                    }
+                }
             }
+            State::Returning(t) => self.returning(inp, t),
         }
+    }
+
+    /// The crash has stopped: a low-energy hard stop keeps its take on screen until the take ends
+    /// (`ArbStateCrashing` E_STATE_AFTERCRASH_SLOW); anything else hands over to the chase camera.
+    fn end_crash(&mut self) {
+        self.bystander = None;
+        self.taken_down_cam = None;
+        if self.crash_type == CrashType::Low && self.playing.is_some() {
+            self.state = State::AfterSlow;
+        } else {
+            self.playing = None;
+            self.state = State::AfterCrash(0.0);
+        }
+    }
+
+    /// The blend from the last crash pose to the chase camera, one `RETURN_TIME` long.
+    fn returning(&mut self, inp: &CrashInput, t: f32) -> Option<CrashOutput> {
+        let t = t + inp.dt_game;
+        if t >= RETURN_TIME || self.last_pose.is_none() {
+            self.state = State::Idle;
+            self.last_pose = None;
+            return None;
+        }
+        self.state = State::Returning(t);
+        let from = self.last_pose?;
+        let k = sine_lerp(0.0, 1.0, t / RETURN_TIME);
+        // the take's blur and depth of field ease out with the same blend as the pose
+        Some(CrashOutput { pose: blend_poses(&from, &inp.gameplay, k), sim_time_scale: 1.0, fx: CameraFx::lerp(&self.last_fx, &CameraFx::default(), k) })
+    }
+
+    /// Whether the crash is within its last `KF_NO_CUT_CRASH_TIME_REMAINING` seconds, when the director stops cutting
+    /// to a different camera (BrnArbStateCrashing.cpp:977).
+    pub fn too_late_to_cut(&self) -> bool {
+        self.crash_time <= KF_NO_CUT_CRASH_TIME_REMAINING
+    }
+
+    /// The tumbling moments take the picture when no hard-stop shot is playing: the running one films the car from its
+    /// gyro rig, and when it cannot be switched to the other takes over.
+    fn tumble(&mut self, inp: &CrashInput) -> Option<CrashOutput> {
+        if let Some(b) = self.bystander.as_mut() {
+            b.update(&crate::bystander::BystanderInput { dt: inp.dt_game, car: inp.car, velocity: inp.car_velocity, ray: inp.ray });
+            if !b.has_failed() {
+                // `MomentBystanderSeesAction`: cars blur 0.25, world 1.0
+                let fx = CameraFx { blur: crate::fx::MotionBlur::request(0.25, 1.0), ..Default::default() };
+                return Some(CrashOutput { pose: b.pose(), sim_time_scale: 1.0, fx });
+            }
+            self.bystander = None;
+        }
+        let ti = TumbleInput { dt: inp.dt_game, dt_world: inp.dt_game, crashing: inp.crashing, car: inp.car, velocity: inp.car_velocity, ray: inp.ray };
+        for _ in 0..2 {
+            let a = self.tumble_active;
+            if let Some(o) = self.tumble[a].update(&ti) {
+                return Some(CrashOutput { pose: o.pose, sim_time_scale: 1.0, fx: o.fx });
+            }
+            if !self.tumble[a].take_blocked() {
+                return None;
+            }
+            self.tumble_active = 1 - a;
+        }
+        None
+    }
+
+    /// `ArbStateCrashing`'s taken-down camera: when the player was taken down, shot 0 of the "Takendown" group is
+    /// played with the killer as the take's second car.
+    fn taken_down(&mut self, inp: &CrashInput) -> Option<CrashOutput> {
+        let killer = inp.killer?;
+        if self.taken_down_cam.is_none() {
+            self.taken_down_cam = crate::shot_player::ShotPlayer::from_group(&self.data, TAKENDOWN_GROUP, 0);
+        }
+        let spaces = Spaces { car2: killer, ..self.spaces(inp) };
+        let out = self.taken_down_cam.as_mut()?.update(inp.dt_game, &spaces, &inp.gameplay)?;
+        Some(CrashOutput { pose: out.pose, sim_time_scale: out.sim_time_scale, fx: out.fx })
+    }
+
+    /// Whether a tumbling moment is filming the crash.
+    pub fn is_tumbling(&self) -> bool {
+        self.state == State::Active && self.playing.is_none() && self.tumble.iter().any(|t| t.is_valid())
     }
 
     fn play(&mut self, inp: &CrashInput) -> Option<CrashOutput> {
@@ -576,6 +731,9 @@ impl CrashDirector {
         let p = self.playing.as_mut()?;
         let take = self.data.takes.get(p.guid)?;
         p.timer = (p.timer + inp.dt_game).min(p.length);
+        // ShotSelector::Update (BrnShotSelector.cpp:~89): the shot the published camera came from is stamped
+        // every frame it is on screen, not only when it is chosen
+        self.selector.mark_used(p.group, p.index);
         let param = (p.timer / p.length).min(1.0);
         let s = self.data.takes.sample(take, param);
         let mut pose = pose_from_sample(&s, &spaces);
@@ -600,14 +758,28 @@ impl CrashDirector {
         if let Some(u) = p.ultra_slomo {
             sim_scale = u;
         }
+        // what the take asks of the post-fx
+        let mut fx = CameraFx::from_take(&s);
         // optional blend towards the chase camera
         let raw = s.f(el::CAMERA_BLEND_AMOUNT) * 0.01;
         if raw > 0.0 {
             let t = blend_curve(s.i(el::BLEND_CURVE), raw);
             pose = blend_poses(&pose, &inp.gameplay, t);
+            fx = CameraFx::lerp(&fx, &CameraFx::default(), t);
         }
         pose.frame = orthonormalize(&pose.frame);
-        Some(CrashOutput { pose, sim_time_scale: sim_scale.min(1.0) })
+        Some(CrashOutput { pose, sim_time_scale: sim_scale.min(1.0), fx })
+    }
+
+    /// The sim time scale the impact slow motion wrote this frame, or None when it left the scale alone. It applies
+    /// even when `update` returns no picture (no shot and no tumbling moment), so the viewer reads it here.
+    pub fn impact_slomo_scale(&self) -> Option<f32> {
+        self.slomo_scale
+    }
+
+    /// Whether a crash is being replayed (not yet handing the picture back): what the crash screen effect follows.
+    pub fn is_replaying(&self) -> bool {
+        self.state == State::Active
     }
 
     pub fn is_active(&self) -> bool {
@@ -623,12 +795,12 @@ impl CrashDirector {
     }
 }
 
-fn blend_poses(a: &CameraPose, b: &CameraPose, t: f32) -> CameraPose {
+pub(crate) fn blend_poses(a: &CameraPose, b: &CameraPose, t: f32) -> CameraPose {
     CameraPose { frame: slerp_frame(&a.frame, &b.frame, t), fov_deg: a.fov_deg + (b.fov_deg - a.fov_deg) * t }
 }
 
 /// The take's blend-curve mapping (0 linear, 1 sine, 2 exponential, 3 cubic power).
-fn blend_curve(kind: i32, raw: f32) -> f32 {
+pub(crate) fn blend_curve(kind: i32, raw: f32) -> f32 {
     match kind {
         1 => sine_lerp(0.0, 1.0, raw),
         2 => {
@@ -697,5 +869,129 @@ mod tests {
             assert!(blend_curve(kind, 0.0) < 0.05, "curve {kind}");
             assert!(blend_curve(kind, 1.0) > 0.95, "curve {kind}");
         }
+    }
+
+    fn no_shots() -> CrashDirector {
+        // an empty take table and an empty vault: no shot group has any shot
+        CrashDirector::new(Arc::new(CameraData::new(&[0, 0, 0, 0], Vec::new()).unwrap()))
+    }
+
+    fn crash_input<'a>(ray: &'a dyn Fn(Vec3, Vec3) -> Option<(Vec3, Vec3)>, crashing: bool, hit: Option<HitInfo>, car: Frame) -> CrashInput<'a> {
+        CrashInput {
+            dt_game: 1.0 / 60.0,
+            dt_sim: 1.0 / 60.0,
+            crashing,
+            hit,
+            car,
+            car_velocity: Vec3::ZERO,
+            car_up_ground_normal: None,
+            ground_test: GroundTest::from_distance(None),
+            event_owns_timing: false,
+            other_car: None,
+            killer: None,
+            max_speed_mph: 180.0,
+            half_extents: Vec3::new(0.9, 0.6, 2.3),
+            gameplay: CameraPose { frame: Frame::IDENTITY, fov_deg: 60.0 },
+            ray,
+            random: 0.5,
+        }
+    }
+
+    fn frontal_wall_hit(speed_mph: f32) -> Option<HitInfo> {
+        Some(HitInfo { normal_out: Vec3::Z, speed_mph, vs_wall: true })
+    }
+
+    #[test]
+    fn the_crash_lasts_while_the_car_is_crashing_not_only_six_seconds() {
+        // GameState::mfCrashTimeRemaining is a 6 s window that only stops the director cutting (last second);
+        // the arbitrator leaves the crash state when mbCrashActive drops (BrnMainDirector.cpp:2906).
+        let ray = |_: Vec3, _: Vec3| -> Option<(Vec3, Vec3)> { None };
+        let mut d = no_shots();
+        d.update(&crash_input(&ray, true, frontal_wall_hit(170.0), car_at_origin()));
+        for _ in 0..(8 * 60) {
+            d.update(&crash_input(&ray, true, None, car_at_origin()));
+        }
+        assert!(d.is_active(), "still crashing after 8 s");
+        assert!(d.too_late_to_cut());
+        d.update(&crash_input(&ray, false, None, car_at_origin()));
+        assert!(matches!(d.state, State::AfterCrash(_)), "crash over: chase camera hold");
+        for _ in 0..(2 * 60) {
+            d.update(&crash_input(&ray, false, None, car_at_origin()));
+        }
+        assert!(!d.is_active(), "the 0.5 s hold and 1 s blend have run out");
+    }
+
+    #[test]
+    fn a_low_energy_hard_stop_keeps_its_take_after_the_crash_and_others_hand_over() {
+        // ArbStateCrashing: a LOW-energy crash whose selected moment is the hard stop stays on that moment's camera
+        // (E_STATE_AFTERCRASH_SLOW); any other crash goes to the chase camera for 0.5 s (E_STATE_AFTERCRASH).
+        let playing = || Playing {
+            guid: 0,
+            group: CrashType::Low,
+            index: 0,
+            timer: 0.0,
+            length: 1.0,
+            ultra_slomo: None,
+            inertia_frame: 0,
+            prev_actual: Frame::IDENTITY,
+            shake: ShakePlayer::new(),
+        };
+        let mut d = no_shots();
+        d.crash_type = CrashType::Low;
+        d.playing = Some(playing());
+        d.end_crash();
+        assert_eq!(d.state, State::AfterSlow);
+        assert!(d.playing.is_some());
+
+        let mut d = no_shots();
+        d.crash_type = CrashType::Normal;
+        d.playing = Some(Playing { group: CrashType::Normal, ..playing() });
+        d.end_crash();
+        assert_eq!(d.state, State::AfterCrash(0.0));
+        assert!(d.playing.is_none());
+    }
+
+    #[test]
+    fn ultra_slow_motion_counts_only_allocated_hard_stops() {
+        // BrnMomentHardStop.cpp:336-352 counts the high-energy world crashes it allocates (SEARCHING needs an
+        // upright car, GameState's cpp:496 gate); a crash on a tipped car is left to the tumbling moments.
+        let ray = |_: Vec3, _: Vec3| -> Option<(Vec3, Vec3)> { None };
+        let tipped = Frame::new(Vec3::X, Vec3::X, Vec3::Z, Vec3::ZERO);
+        let mut d = no_shots();
+        d.update(&crash_input(&ray, true, frontal_wall_hit(170.0), tipped));
+        assert_eq!(d.crash_type(), CrashType::High);
+        assert_eq!(d.high_energy_world_crashes, 0);
+        for _ in 0..(3 * 60) {
+            d.update(&crash_input(&ray, false, None, tipped));
+        }
+        d.update(&crash_input(&ray, true, frontal_wall_hit(170.0), car_at_origin()));
+        assert_eq!(d.high_energy_world_crashes, 1);
+    }
+
+    #[test]
+    fn the_impact_slow_motion_reaches_the_sim_even_with_no_picture_up() {
+        // An upright car hits a wall at 170 mph with no shots to film it, so update() has no picture. The car then
+        // flips downward at 13.5 m/s (over 30 MPH) in the air: ApplySlomoAndShake still writes the burst scale.
+        let ray = |_: Vec3, _: Vec3| -> Option<(Vec3, Vec3)> { None };
+        let mut d = no_shots();
+        let mut first = crash_input(&ray, true, frontal_wall_hit(170.0), car_at_origin());
+        first.car_velocity = Vec3::new(0.0, 20.0, 0.0);
+        d.update(&first);
+        let mut flip = crash_input(&ray, true, None, car_at_origin());
+        flip.car_velocity = Vec3::new(0.0, -13.5, 0.0);
+        assert!(d.update(&flip).is_none(), "no picture: the chase camera keeps it");
+        assert_eq!(d.impact_slomo_scale(), Some(crate::impact_slomo::SLOMO_TIME_SCALE));
+    }
+
+    #[test]
+    fn the_shot_selector_stamps_the_shot_on_every_frame_it_is_shown() {
+        let mut s = ShotSelector::default();
+        s.tick();
+        s.tick();
+        s.mark_used(CrashType::Normal, 3);
+        assert_eq!(s.last_used[1][3], 2);
+        s.tick();
+        s.mark_used(CrashType::Normal, 3);
+        assert_eq!(s.last_used[1][3], 3, "a later frame restamps the same shot");
     }
 }

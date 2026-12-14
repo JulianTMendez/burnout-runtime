@@ -85,6 +85,16 @@ impl Body {
         self.world_inv_inertia
     }
 
+    /// Pending (not yet drained) world torque: C++ `mTotalTorque` (ExternalPhysicsBody.h, +0xF0).
+    pub(crate) fn pending_torque_mut(&mut self) -> &mut Vec3 {
+        &mut self.torque
+    }
+
+    /// Pending (not yet drained) world angular impulse: C++ `mTotalAngularImpulse` (+0x110).
+    pub(crate) fn pending_angular_impulse_mut(&mut self) -> &mut Vec3 {
+        &mut self.ang_impulse
+    }
+
     pub fn add_world_force(&mut self, f: Vec3) {
         self.force += f;
     }

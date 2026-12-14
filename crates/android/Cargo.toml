@@ -1,0 +1,39 @@
+[package]
+name = "burnout-android"
+version.workspace = true
+edition.workspace = true
+
+# Build and install on a connected phone: `cargo apk run -p burnout-android --release` (see crates/viewer/src/android.rs
+# for where the game files go).
+[lib]
+name = "burnout_runtime"
+crate-type = ["cdylib"]
+
+[dependencies]
+viewer.workspace = true
+winit = { workspace = true, features = ["android-native-activity"] }
+
+[package.metadata.android]
+package = "dev.burnout.runtime"
+build_targets = ["aarch64-linux-android"]
+
+[package.metadata.android.sdk]
+min_sdk_version = 28
+target_sdk_version = 34
+
+# read the game files from /sdcard/BurnoutRuntime (see crates/viewer/src/android.rs)
+[[package.metadata.android.uses_permission]]
+name = "android.permission.MANAGE_EXTERNAL_STORAGE"
+
+[package.metadata.android.application]
+label = "Burnout Runtime"
+theme = "@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen"
+
+[package.metadata.android.application.activity]
+orientation = "sensorLandscape"
+config_changes = "orientation|screenSize|screenLayout|keyboardHidden|uiMode|smallestScreenSize|density"
+
+# release builds are signed with the Android debug key (sideloading only)
+[package.metadata.android.signing.release]
+path = "C:/Users/julia/.android/debug.keystore"
+keystore_password = "android"

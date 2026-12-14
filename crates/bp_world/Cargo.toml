@@ -9,3 +9,9 @@ bp_model.workspace = true
 bp_material.workspace = true
 bp_texture.workspace = true
 tracing.workspace = true
+anyhow.workspace = true
+glam.workspace = true
+
+serde.workspace = true
+serde_json.workspace = true
+collision_bp.workspace = true

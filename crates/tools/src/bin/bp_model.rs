@@ -31,6 +31,10 @@ struct Cli {
     obj: Option<PathBuf>,
     #[arg(long)]
     preview: Option<PathBuf>,
+    /// `file` is the game directory: write every vehicle (body + wheels) as
+    /// <dir>/<class>/<display name>.obj, one per distinct display name
+    #[arg(long)]
+    export_cars: Option<PathBuf>,
 }
 
 /// Decoded geometry ready for export: positions, normals, uvs, triangle list.
@@ -79,8 +83,196 @@ impl<'a> Ctx<'a> {
     }
 }
 
+impl Geometry {
+    fn new() -> Self {
+        Geometry { pos: vec![], nrm: vec![], uv: vec![], tris: vec![] }
+    }
+
+    /// Append `pg` with each position mapped by `xp` and each normal by `xn`.
+    fn append(&mut self, pg: &Geometry, xp: impl Fn([f32; 3]) -> [f32; 3], xn: impl Fn([f32; 3]) -> [f32; 3]) {
+        let base = self.pos.len() as u32;
+        self.pos.extend(pg.pos.iter().map(|&p| xp(p)));
+        self.nrm.extend(pg.nrm.iter().map(|&n| {
+            let n = xn(n);
+            let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-6);
+            n.map(|c| c / l)
+        }));
+        self.uv.extend(&pg.uv);
+        self.tris.extend(pg.tris.iter().map(|t| t.map(|i| i + base)));
+    }
+}
+
+/// Every part of the bundle's vehicle graphics spec (type 0x10006) at LOD 0, placed by its part matrix.
+/// Returns the geometry and the counts of parts placed and parts without geometry in this bundle.
+fn assemble_vehicle(b: &Bundle, cx: &Ctx, max_parts: usize) -> Result<(Geometry, usize, usize)> {
+    let se = b.entries.iter().find(|e| e.type_id == 0x10006).context("no graphics spec in bundle")?;
+    let spec = bp_model::GraphicsSpec::parse(&b.block(se, 0)?, &cx.imports(se)?)?;
+    let mut g = Geometry::new();
+    let (mut placed, mut missing) = (0, 0);
+    for part in spec.parts.iter().take(max_parts) {
+        let lod0 = cx.by_id.get(&part.model).and_then(|e| Model::parse(&b.block(e, 0).ok()?, &cx.imports(e).ok()?).ok()).and_then(|m| m.lods.first().copied());
+        let Some(re) = lod0.and_then(|id| cx.by_id.get(&id)) else {
+            missing += 1;
+            continue;
+        };
+        let pg = cx.geometry(&cx.renderable(re)?)?;
+        let m = part.matrix;
+        g.append(
+            &pg,
+            |p| [0, 1, 2].map(|k| p[0] * m[k] + p[1] * m[4 + k] + p[2] * m[8 + k] + m[12 + k]),
+            |n| [0, 1, 2].map(|k| n[0] * m[k] + n[1] * m[4 + k] + n[2] * m[8 + k]),
+        );
+        placed += 1;
+    }
+    Ok((g, placed, missing))
+}
+
+fn write_obj(path: &std::path::Path, g: &Geometry, header: &str) -> Result<()> {
+    let mut w = BufWriter::new(File::create(path)?);
+    writeln!(w, "# {header}")?;
+    for v in &g.pos {
+        writeln!(w, "v {} {} {}", v[0], v[1], v[2])?;
+    }
+    for v in &g.uv {
+        writeln!(w, "vt {} {}", v[0], 1.0 - v[1])?;
+    }
+    for v in &g.nrm {
+        writeln!(w, "vn {} {} {}", v[0], v[1], v[2])?;
+    }
+    for t in &g.tris {
+        let f = |i: u32| format!("{0}/{0}/{0}", i + 1);
+        writeln!(w, "f {} {} {}", f(t[0]), f(t[1]), f(t[2]))?;
+    }
+    Ok(())
+}
+
+/// The wheel model's LOD 0 geometry for a vehicle-list wheel name, from WHEELS/. When the install has no file for
+/// that wheel, another design of the same diameter and width stands in (as the viewer does).
+fn wheel_geometry(game: &std::path::Path, wheel: &str) -> Option<Geometry> {
+    let mut names = bp_vehicle::wheel_file_candidates(wheel);
+    let lower = wheel.to_ascii_lowercase();
+    let parts: Vec<&str> = lower.split('_').collect();
+    let digits = |s: &str| s.chars().take_while(|c| c.is_ascii_digit()).collect::<String>();
+    if parts.len() == 4 {
+        let tail = format!("{}{}", digits(parts[2]), digits(parts[3]));
+        for sp in [digits(parts[0]).as_str(), "10", "5", "8", "2", "3", "1", "4", "6", "7"] {
+            for d in 1..=30u32 {
+                names.push(format!("WHE_{sp}{d}{tail}_GR.BNDL"));
+                names.push(format!("WHE_{sp}{d:02}{tail}_GR.BNDL"));
+            }
+        }
+    }
+    let data = names.iter().find_map(|n| std::fs::read(game.join("WHEELS").join(n)).ok())?;
+    let b = Bundle::parse(&data).ok()?;
+    let cx = Ctx::new(&b);
+    let se = b.entries.iter().find(|e| e.type_id == 0x1000a)?;
+    let (model, _) = bp_vehicle::wheel_graphics_models(&b.block(se, 0).ok()?, &cx.imports(se).ok()?)?;
+    let me = cx.by_id.get(&model)?;
+    let lod0 = *Model::parse(&b.block(me, 0).ok()?, &cx.imports(me).ok()?).ok()?.lods.first()?;
+    cx.geometry(&cx.renderable(cx.by_id.get(&lod0)?).ok()?).ok()
+}
+
+/// "Hunter CAVALRY" -> "Hunter Cavalry" (short or numbered words such as GT and SI-7 stay as they are);
+/// characters Windows rejects in file names are dropped.
+fn file_name(display: &str) -> String {
+    display
+        .split_whitespace()
+        .map(|w| {
+            let mut c = w.chars();
+            let first = c.next().map(|f| f.to_ascii_uppercase()).into_iter();
+            if w.len() <= 2 || w.chars().any(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit()) { w.to_string() } else { first.chain(c.flat_map(|ch| ch.to_lowercase())).collect() }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .filter(|c| !r#"<>:"/\|?*"#.contains(*c))
+        .collect()
+}
+
+fn export_cars(game: &std::path::Path, out: &std::path::Path) -> Result<()> {
+    let list = std::fs::read(game.join("VEHICLES/VEHICLELIST.BUNDLE")).context("VEHICLES/VEHICLELIST.BUNDLE")?;
+    let lb = Bundle::parse(&list)?;
+    let le = lb.entries.iter().find(|e| e.type_id == 0x10005).context("no vehicle list")?;
+    let main = lb.block(le, 0)?;
+    let entries = bp_vehicle::parse_vehicle_list(&main);
+    let records = bp_vehicle::car_boost::vehicle_list_records(&main);
+    let text = |r: &[u8], a: usize, b: usize| {
+        let s = &r[a..b];
+        String::from_utf8_lossy(&s[..s.iter().position(|&c| c == 0).unwrap_or(s.len())]).trim().to_string()
+    };
+    let mut seen = std::collections::HashSet::new();
+    let (mut written, mut failed) = (0, 0);
+    for (e, r) in entries.iter().zip(&records) {
+        let display = text(r, 0x30, 0x70);
+        let class = if e.id.starts_with('T') {
+            "Traffic"
+        } else {
+            match r[bp_vehicle::car_boost::CAR_TYPE_OFFSET] {
+                0x13 => "Bike",
+                0 => "Speed",
+                1 => "Aggression",
+                2 => "Stunt",
+                _ => "Other",
+            }
+        };
+        let name = if display.is_empty() { e.id.clone() } else { file_name(&display) };
+        if !seen.insert((class, name.clone())) {
+            continue;
+        }
+        let path = game.join("VEHICLES").join(format!("VEH_{}_GR.BIN", e.id));
+        let built = (|| -> Result<(Geometry, usize)> {
+            let data = std::fs::read(&path).with_context(|| path.display().to_string())?;
+            let b = Bundle::parse(&data)?;
+            let cx = Ctx::new(&b);
+            let (mut g, placed, _) = assemble_vehicle(&b, &cx, usize::MAX)?;
+            anyhow::ensure!(placed > 0, "no part geometry");
+            let mut wheels = 0;
+            let at = std::fs::read(game.join("VEHICLES").join(format!("VEH_{}_AT.BIN", e.id))).ok();
+            let at = at.as_deref().and_then(|d| Bundle::parse(d).ok());
+            let placements = at.as_ref().and_then(|ab| {
+                let ae = ab.entries.iter().find(|x| x.type_id == 0x1001c)?;
+                bp_vehicle::wheel_placements(&ab.block(ae, 0).ok()?)
+            });
+            if let (Some(pl), Some(wg)) = (placements, wheel_geometry(game, &e.wheel)) {
+                for w in pl {
+                    // authored for one side; the left side is turned around Y. The AT hub height is in physics
+                    // space, so the tyre rests on the ground instead (hub y = radius), as in the viewer.
+                    let sgn = if w.position[0] < 0.0 { -1.0 } else { 1.0 };
+                    let hub = [w.position[0], w.scale[1] * 0.5, w.position[2]];
+                    let s = w.scale;
+                    g.append(
+                        &wg,
+                        |p| [hub[0] + sgn * p[0] * s[0], hub[1] + p[1] * s[1], hub[2] + sgn * p[2] * s[2]],
+                        |n| [sgn * n[0] / s[0], n[1] / s[1], sgn * n[2] / s[2]],
+                    );
+                    wheels += 1;
+                }
+            }
+            Ok((g, wheels))
+        })();
+        match built {
+            Ok((g, wheels)) => {
+                let dir = out.join(class);
+                std::fs::create_dir_all(&dir)?;
+                write_obj(&dir.join(format!("{name}.obj")), &g, &format!("{display} ({}), wheel {}", e.id, e.wheel))?;
+                println!("{class:<10} {name:<40} {:<9} {} tris, {wheels} wheels", e.id, g.tris.len());
+                written += 1;
+            }
+            Err(err) => {
+                eprintln!("{class:<10} {name:<40} {:<9} FAILED: {err:#}", e.id);
+                failed += 1;
+            }
+        }
+    }
+    println!("{written} written, {failed} failed, {} list entries", entries.len());
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Some(out) = &cli.export_cars {
+        return export_cars(&cli.file, out);
+    }
     if cli.file.is_dir() {
         return check_all(&cli.file);
     }
@@ -93,27 +285,7 @@ fn main() -> Result<()> {
         println!("model {:#010x}: {} LODs {:x?} dist {:?}", e.id, m.lods.len(), m.lods, m.lod_distances);
     }
     if cli.vehicle {
-        let se = b.entries.iter().find(|e| e.type_id == 0x10006).context("no graphics spec in bundle")?;
-        let spec = bp_model::GraphicsSpec::parse(&b.block(se, 0)?, &cx.imports(se)?)?;
-        let mut g = Geometry { pos: vec![], nrm: vec![], uv: vec![], tris: vec![] };
-        let (mut placed, mut missing) = (0, 0);
-        for part in spec.parts.iter().take(cli.parts.unwrap_or(usize::MAX)) {
-            let lod0 = cx.by_id.get(&part.model).and_then(|e| Model::parse(&b.block(e, 0).ok()?, &cx.imports(e).ok()?).ok()).and_then(|m| m.lods.first().copied());
-            let Some(re) = lod0.and_then(|id| cx.by_id.get(&id)) else {
-                missing += 1;
-                continue;
-            };
-            let pg = cx.geometry(&cx.renderable(re)?)?;
-            let base = g.pos.len() as u32;
-            let m = part.matrix;
-            for (p, n) in pg.pos.iter().zip(&pg.nrm) {
-                g.pos.push([0, 1, 2].map(|k| p[0] * m[k] + p[1] * m[4 + k] + p[2] * m[8 + k] + m[12 + k]));
-                g.nrm.push([0, 1, 2].map(|k| n[0] * m[k] + n[1] * m[4 + k] + n[2] * m[8 + k]));
-            }
-            g.uv.extend(&pg.uv);
-            g.tris.extend(pg.tris.iter().map(|t| t.map(|i| i + base)));
-            placed += 1;
-        }
+        let (g, placed, missing) = assemble_vehicle(&b, &cx, cli.parts.unwrap_or(usize::MAX))?;
         println!("vehicle: {placed} parts placed, {missing} without geometry in this bundle; {} verts, {} tris", g.pos.len(), g.tris.len());
         if let Some(p) = &cli.preview {
             write_preview(p, &g)?;
@@ -135,20 +307,7 @@ fn main() -> Result<()> {
         r.bounding_sphere
     );
     if let Some(p) = &cli.obj {
-        let mut w = BufWriter::new(File::create(p)?);
-        for v in &g.pos {
-            writeln!(w, "v {} {} {}", v[0], v[1], v[2])?;
-        }
-        for v in &g.uv {
-            writeln!(w, "vt {} {}", v[0], 1.0 - v[1])?;
-        }
-        for v in &g.nrm {
-            writeln!(w, "vn {} {} {}", v[0], v[1], v[2])?;
-        }
-        for t in &g.tris {
-            let f = |i: u32| format!("{0}/{0}/{0}", i + 1);
-            writeln!(w, "f {} {} {}", f(t[0]), f(t[1]), f(t[2]))?;
-        }
+        write_obj(p, &g, &format!("renderable {rid:#x}"))?;
     }
     if let Some(p) = &cli.preview {
         write_preview(p, &g)?;

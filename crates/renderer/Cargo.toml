@@ -11,3 +11,7 @@ tracing.workspace = true
 anyhow.workspace = true
 glam.workspace = true
 bytemuck.workspace = true
+bp_shader.workspace = true
+
+[dev-dependencies]
+naga = { version = "26", features = ["wgsl-in"] }

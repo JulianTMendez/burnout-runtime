@@ -1,0 +1,12 @@
+[package]
+name = "bp_police"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+glam.workspace = true
+bp_ai.workspace = true
+tracing.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true

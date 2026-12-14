@@ -49,6 +49,26 @@ pub struct SoupList {
     pub soups: Vec<Soup>,
 }
 
+impl SoupList {
+    /// Turns the list 180° about Y (x, z negated). Determinant +1, so polygon
+    /// winding is kept; only the xz bounds swap ends.
+    pub fn rotate_y180(&mut self) {
+        let flip = |min: &mut [f32; 3], max: &mut [f32; 3]| {
+            for k in [0, 2] {
+                (min[k], max[k]) = (-max[k], -min[k]);
+            }
+        };
+        flip(&mut self.min, &mut self.max);
+        for s in &mut self.soups {
+            for v in &mut s.vertices {
+                v[0] = -v[0];
+                v[2] = -v[2];
+            }
+            flip(&mut s.min, &mut s.max);
+        }
+    }
+}
+
 fn u32_at(d: &[u8], at: usize) -> Result<u32, CollisionError> {
     d.get(at..at + 4)
         .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
@@ -146,6 +166,8 @@ pub struct SphereContact {
     /// How far the sphere is inside the surface (radius - distance).
     pub depth: f32,
     pub props: u32,
+    /// The triangle's corners.
+    pub tri: [[f32; 3]; 3],
 }
 
 /// Closest point to `p` on triangle `abc`.
@@ -183,7 +205,9 @@ fn closest_on_triangle(p: [f32; 3], a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> [f
     [a[0] + ab[0] * v + ac[0] * w, a[1] + ab[1] * v + ac[1] * w, a[2] + ab[2] * v + ac[2] * w]
 }
 
-const CELL: f32 = 128.0;
+/// Broad-phase cell size. Every sensor query gathers, sorts and dedups all soups registered
+/// in the cells it touches, so cells must stay small next to dense generated districts.
+const CELL: f32 = 32.0;
 
 #[derive(Default)]
 pub struct CollisionWorld {
@@ -203,6 +227,12 @@ fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
 
 /// Moller-Trumbore, double-sided. Returns t.
 fn ray_tri(o: [f32; 3], d: [f32; 3], a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> Option<f32> {
+    // Evaluate barycentric coordinates in double precision. Large authored-city
+    // coordinates exposed false misses at shared triangle edges with f32 products.
+    let sub = |a: [f32;3], b: [f32;3]| [a[0] as f64-b[0] as f64,a[1] as f64-b[1] as f64,a[2] as f64-b[2] as f64];
+    let cross = |a: [f64;3], b: [f64;3]| [a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
+    let dot = |a: [f64;3], b: [f64;3]| a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+    let d=d.map(f64::from);
     let e1 = sub(b, a);
     let e2 = sub(c, a);
     let p = cross(d, e2);
@@ -211,18 +241,27 @@ fn ray_tri(o: [f32; 3], d: [f32; 3], a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> O
         return None;
     }
     let inv = 1.0 / det;
+    let normal=cross(e1,e2);
+    let area=dot(normal,normal).sqrt();
+    // Clipped road/apron boundaries can differ by one f32 coordinate ULP.
+    // Bound edge acceptance in world metres instead of a scale-dependent barycentric epsilon.
+    let edge_tolerance=0.002;
+    let tolerance_u=edge_tolerance*dot(e2,e2).sqrt()/area;
+    let tolerance_v=edge_tolerance*dot(e1,e1).sqrt()/area;
+    let bc=sub(c,b);
+    let tolerance_w=edge_tolerance*dot(bc,bc).sqrt()/area;
     let s = sub(o, a);
     let u = dot(s, p) * inv;
-    if !(0.0..=1.0).contains(&u) {
+    if u < -tolerance_u {
         return None;
     }
     let q = cross(s, e1);
     let v = dot(d, q) * inv;
-    if v < 0.0 || u + v > 1.0 {
+    if v < -tolerance_v || u + v > 1.0+tolerance_w {
         return None;
     }
     let t = dot(e2, q) * inv;
-    (t >= 0.0).then_some(t)
+    (t >= 0.0).then_some(t as f32)
 }
 
 impl CollisionWorld {
@@ -276,16 +315,31 @@ impl CollisionWorld {
         }
         let d = [dir[0] / len, dir[1] / len, dir[2] / len];
         let end = [origin[0] + d[0] * max_dist, origin[2] + d[2] * max_dist];
-        // Candidate soups: every cell the ray's xz bounding box covers along the segment,
-        // sampled at half-cell steps (cheap and safe for the ray lengths used here).
-        let steps = ((max_dist.hypot(0.0) / (CELL * 0.5)).ceil() as usize).max(1) + 1;
+        // Candidate soups: every cell under the segment's xz bounding box (exact for the short
+        // wheel and probe rays); long diagonal rays sample a corridor along the segment instead.
         let mut ids: Vec<u32> = Vec::new();
-        for i in 0..=steps {
-            let f = i as f32 / steps as f32;
-            let x = origin[0] + (end[0] - origin[0]) * f;
-            let z = origin[2] + (end[1] - origin[2]) * f;
-            if let Some(v) = self.grid.get(&((x / CELL).floor() as i32, (z / CELL).floor() as i32)) {
-                ids.extend(v);
+        let (x0, x1) = (origin[0].min(end[0]), origin[0].max(end[0]));
+        let (z0, z1) = (origin[2].min(end[1]), origin[2].max(end[1]));
+        let (c0, c1) = (((x0 / CELL).floor() as i32, (z0 / CELL).floor() as i32), ((x1 / CELL).floor() as i32, (z1 / CELL).floor() as i32));
+        if ((c1.0 - c0.0 + 1) as i64) * ((c1.1 - c0.1 + 1) as i64) <= 16 {
+            for cx in c0.0..=c1.0 {
+                for cz in c0.1..=c1.1 {
+                    if let Some(v) = self.grid.get(&(cx, cz)) {
+                        ids.extend(v);
+                    }
+                }
+            }
+        } else {
+            let steps = ((max_dist / (CELL * 0.25)).ceil() as usize).max(1) + 1;
+            for i in 0..=steps {
+                let f = i as f32 / steps as f32;
+                let x = origin[0] + (end[0] - origin[0]) * f;
+                let z = origin[2] + (end[1] - origin[2]) * f;
+                for (dx, dz) in [(0.0, 0.0), (0.5, 0.0), (-0.5, 0.0), (0.0, 0.5), (0.0, -0.5)] {
+                    if let Some(v) = self.grid.get(&(((x + dx * CELL) / CELL).floor() as i32, ((z + dz * CELL) / CELL).floor() as i32)) {
+                        ids.extend(v);
+                    }
+                }
             }
         }
         ids.sort_unstable();
@@ -347,6 +401,16 @@ impl CollisionWorld {
     /// Every triangle the sphere penetrates, deepest first (at most `max` of them).
     pub fn sphere_contacts(&self, centre: [f32; 3], radius: f32, max: usize) -> Vec<SphereContact> {
         let mut out: Vec<SphereContact> = Vec::new();
+        self.for_each_triangle_near(centre, radius, |a, b, c, props| {
+            out.extend(sphere_triangle_contact(centre, radius, a, b, c, props));
+        });
+        out.sort_by(|a, b| b.depth.total_cmp(&a.depth));
+        out.truncate(max);
+        out
+    }
+
+    /// The triangles `sphere_contacts(centre, radius, ..)` tests, in the order it tests them (soup id, then polygon).
+    fn for_each_triangle_near(&self, centre: [f32; 3], radius: f32, mut f: impl FnMut([f32; 3], [f32; 3], [f32; 3], u32)) {
         for (_, s) in self.soups_in([centre[0] - radius, centre[2] - radius], [centre[0] + radius, centre[2] + radius]) {
             if (0..3).any(|k| centre[k] + radius < s.min[k] || centre[k] - radius > s.max[k]) {
                 continue;
@@ -355,33 +419,28 @@ impl CollisionWorld {
                 let a = s.vertices[p.v[0] as usize];
                 let b = s.vertices[p.v[1] as usize];
                 let c = s.vertices[p.v[2] as usize];
-                let mut tris = [Some((a, b, c)), None];
+                f(a, b, c, p.props);
                 if let Some(i3) = p.v3 {
-                    tris[1] = Some((b, s.vertices[i3 as usize], c));
-                }
-                for (a, b, c) in tris.into_iter().flatten() {
-                    let q = closest_on_triangle(centre, a, b, c);
-                    let d = sub(centre, q);
-                    let dist = dot(d, d).sqrt();
-                    if dist >= radius {
-                        continue;
-                    }
-                    let mut n = cross(sub(b, a), sub(c, a));
-                    let l = dot(n, n).sqrt();
-                    if l < 1e-12 {
-                        continue;
-                    }
-                    n = [n[0] / l, n[1] / l, n[2] / l];
-                    if dot(n, d) < 0.0 || (dist < 1e-6 && dot(n, sub(centre, a)) < 0.0) {
-                        n = [-n[0], -n[1], -n[2]];
-                    }
-                    out.push(SphereContact { point: q, normal: n, depth: radius - dist, props: p.props });
+                    f(b, s.vertices[i3 as usize], c, p.props);
                 }
             }
         }
-        out.sort_by(|a, b| b.depth.total_cmp(&a.depth));
-        out.truncate(max);
-        out
+    }
+
+    /// Gathers the triangles within `radius` of `centre` once, so that many small sphere queries inside that ball (a
+    /// loose panel's 26 probe points, swept and corrected many times a tick) need not scan whole soups each time.
+    /// `NearTriangles::sphere_contacts` returns exactly what `sphere_contacts` would for any sphere it `covers`.
+    pub fn near(&self, centre: [f32; 3], radius: f32) -> NearTriangles {
+        let mut tris = Vec::new();
+        self.for_each_triangle_near(centre, radius, |a, b, c, props| {
+            let q = closest_on_triangle(centre, a, b, c);
+            let d = sub(centre, q);
+            // a millimetre of margin so float rounding at the rim cannot leave out a triangle a covered sphere touches
+            if dot(d, d).sqrt() < radius + 1e-3 {
+                tris.push(([a, b, c], props));
+            }
+        });
+        NearTriangles { centre, radius, tris }
     }
 
     /// Height of the highest surface at or below `from_y` at (x, z), searching `max_drop` down.
@@ -390,9 +449,66 @@ impl CollisionWorld {
     }
 }
 
+/// One triangle against a sphere, as `CollisionWorld::sphere_contacts` tests it: a contact when the triangle is closer
+/// than `radius`, its normal turned to face the centre (degenerate triangles give none).
+fn sphere_triangle_contact(centre: [f32; 3], radius: f32, a: [f32; 3], b: [f32; 3], c: [f32; 3], props: u32) -> Option<SphereContact> {
+    let q = closest_on_triangle(centre, a, b, c);
+    let d = sub(centre, q);
+    let dist = dot(d, d).sqrt();
+    if dist >= radius {
+        return None;
+    }
+    let mut n = cross(sub(b, a), sub(c, a));
+    let l = dot(n, n).sqrt();
+    if l < 1e-12 {
+        return None;
+    }
+    n = [n[0] / l, n[1] / l, n[2] / l];
+    if dot(n, d) < 0.0 || (dist < 1e-6 && dot(n, sub(centre, a)) < 0.0) {
+        n = [-n[0], -n[1], -n[2]];
+    }
+    Some(SphereContact { point: q, normal: n, depth: radius - dist, props, tri: [a, b, c] })
+}
+
+/// The triangles within a ball (`CollisionWorld::near`). A triangle a smaller sphere inside the ball touches is closer to
+/// the ball's centre than its radius, so it is in the set; the set keeps `sphere_contacts`' order, so ties come out the same.
+pub struct NearTriangles {
+    centre: [f32; 3],
+    radius: f32,
+    tris: Vec<([[f32; 3]; 3], u32)>,
+}
+
+impl NearTriangles {
+    /// The sphere lies inside the gathered ball, so `sphere_contacts` answers it exactly.
+    pub fn covers(&self, centre: [f32; 3], radius: f32) -> bool {
+        let d = sub(centre, self.centre);
+        dot(d, d).sqrt() + radius <= self.radius
+    }
+
+    pub fn sphere_contacts(&self, centre: [f32; 3], radius: f32, max: usize) -> Vec<SphereContact> {
+        let mut out: Vec<SphereContact> =
+            self.tris.iter().filter_map(|&([a, b, c], props)| sphere_triangle_contact(centre, radius, a, b, c, props)).collect();
+        out.sort_by(|a, b| b.depth.total_cmp(&a.depth));
+        out.truncate(max);
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_triangle_edges_remain_hittable_at_city_coordinates() {
+        let a=[12324.344,12.,9563.936];
+        let b=[12332.192,12.,9568.183];
+        let c=[12320.147,12.,9571.776];
+        let d=[12327.995,12.,9576.023];
+        for i in 0..101 { let t=i as f32/100.; let p=[b[0]+(c[0]-b[0])*t,13.,b[2]+(c[2]-b[2])*t];
+            assert!(ray_tri(p,[0.,-1.,0.],a,b,c).is_some() || ray_tri(p,[0.,-1.,0.],b,d,c).is_some());
+        }
+        assert!(ray_tri([12300.,13.,9500.],[0.,-1.,0.],a,b,c).is_none());
+    }
 
     /// Build a one-soup list: a 10 x 10 m horizontal quad at y=5 and a triangle above it.
     fn synthetic() -> Vec<u8> {
@@ -461,5 +577,41 @@ mod tests {
         assert!(w.height_at(50.0, 50.0, 100.0, 200.0).is_none());
         // ray shorter than the distance to the floor misses
         assert!(w.height_at(3.0, 4.0, 10.0, 2.0).is_none());
+    }
+
+    #[test]
+    fn near_triangles_answer_covered_spheres_exactly_as_the_world() {
+        let mut w = CollisionWorld::default();
+        w.add_list(parse_soup_list(&synthetic()).unwrap());
+        let near = w.near([2.0, 10.0, 2.0], 12.0);
+        let mut compared = 0;
+        for i in 0..400 {
+            let t = i as f32 * 0.37;
+            let p = [2.0 + 5.0 * t.sin(), 10.0 + 6.0 * (t * 1.3).cos(), 2.0 + 5.0 * (t * 0.7).sin()];
+            let r = 0.05 + (i % 7) as f32 * 0.8;
+            if !near.covers(p, r) {
+                continue;
+            }
+            compared += 1;
+            let key = |c: &SphereContact| (c.point, c.normal, c.depth, c.props);
+            let a: Vec<_> = w.sphere_contacts(p, r, 3).iter().map(key).collect();
+            let b: Vec<_> = near.sphere_contacts(p, r, 3).iter().map(key).collect();
+            assert_eq!(a, b, "at {p:?} r {r}");
+        }
+        assert!(compared > 100);
+        assert!(!near.covers([30.0, 10.0, 2.0], 0.1));
+    }
+
+    #[test]
+    fn rotated_list_hits_at_negated_xz() {
+        let mut l = parse_soup_list(&synthetic()).unwrap();
+        l.rotate_y180();
+        assert!(l.soups[0].min[0] <= l.soups[0].max[0] && l.soups[0].min[2] <= l.soups[0].max[2]);
+        let mut w = CollisionWorld::default();
+        w.add_list(l);
+        let h = w.height_at(-1.0, -1.0, 100.0, 200.0).unwrap();
+        assert!((h.point[1] - 15.0).abs() < 0.02, "{:?}", h.point);
+        assert!((w.height_at(-3.0, -4.0, 100.0, 200.0).unwrap().point[1] - 5.0).abs() < 0.02);
+        assert!(w.height_at(1.0, 1.0, 100.0, 200.0).is_none());
     }
 }

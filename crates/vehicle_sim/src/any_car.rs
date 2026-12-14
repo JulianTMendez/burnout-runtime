@@ -3,9 +3,11 @@
 
 use crate::car::Car;
 use crate::crash::Impact;
+use crate::spikes::TyreDamage;
 use crate::{GroundHit, Inputs, Sim};
 use glam::{Quat, Vec3};
 
+#[derive(Debug, Clone)]
 pub enum AnyCar {
     Legacy(Box<Sim>),
     Faithful(Box<Car>),
@@ -26,6 +28,20 @@ impl AnyCar {
         matches!(self, AnyCar::Faithful(_))
     }
 
+    pub fn faithful(&self) -> Option<&Car> {
+        match self {
+            AnyCar::Faithful(c) => Some(c),
+            AnyCar::Legacy(_) => None,
+        }
+    }
+
+    pub fn faithful_mut(&mut self) -> Option<&mut Car> {
+        match self {
+            AnyCar::Faithful(c) => Some(c),
+            AnyCar::Legacy(_) => None,
+        }
+    }
+
     pub fn step(&mut self, dt: f32, ground: &dyn Fn([f32; 3], [f32; 3], f32) -> Option<GroundHit>) {
         match self {
             AnyCar::Legacy(s) => s.step(dt, ground),
@@ -42,6 +58,22 @@ impl AnyCar {
             AnyCar::Faithful(c) => {
                 c.controls = crate::car::Controls { gas: i.throttle, brake: i.brake, steering: i.steer, handbrake: i.handbrake, boost: i.boost };
             }
+        }
+    }
+
+    /// Set only the boost control (the boost bar decides when the car may boost).
+    pub fn set_boost(&mut self, on: bool) {
+        match self {
+            AnyCar::Legacy(s) => s.boost_button = on,
+            AnyCar::Faithful(c) => c.controls.boost = on,
+        }
+    }
+
+    /// Raw service-brake demand for the presentation's brake lamps (handbrake is separate).
+    pub fn brake_input(&self) -> f32 {
+        match self {
+            AnyCar::Legacy(s) => s.inputs.brake,
+            AnyCar::Faithful(c) => c.controls.brake,
         }
     }
 
@@ -203,10 +235,59 @@ impl AnyCar {
     }
 
     /// The wheel has left the car: it no longer carries load or drives.
+    /// `Wheel::Twist` (Wheel.h:174): the crash is twisting wheel `i` off; its spin is zeroed and held at zero.
+    pub fn twist_wheel(&mut self, i: usize) {
+        if let AnyCar::Faithful(c) = self {
+            if !c.susp.wheels[i].detached {
+                c.wheels[i].twisted = true;
+                c.wheels[i].omega = 0.0;
+            }
+        }
+    }
+
     pub fn detach_wheel(&mut self, i: usize) {
         if let AnyCar::Faithful(c) = self {
             c.susp.wheels[i].detached = true;
         }
+    }
+
+    /// Puncture tyre `i` (spike strip); faithful car only. False when already damaged or on the legacy model.
+    pub fn puncture_wheel(&mut self, i: usize) -> bool {
+        match self {
+            AnyCar::Faithful(c) => c.puncture_wheel(i),
+            AnyCar::Legacy(_) => false,
+        }
+    }
+
+    /// The damage state of tyre `i`; intact for the legacy model.
+    pub fn tyre_damage(&self, i: usize) -> TyreDamage {
+        match self {
+            AnyCar::Faithful(c) => c.tyre_damage(i),
+            AnyCar::Legacy(_) => TyreDamage::Intact,
+        }
+    }
+
+    /// How many tyres are damaged; 0 for the legacy model.
+    pub fn punctured_count(&self) -> usize {
+        match self {
+            AnyCar::Faithful(c) => c.punctured_count(),
+            AnyCar::Legacy(_) => 0,
+        }
+    }
+
+    /// Restore all tyres; faithful car only.
+    pub fn repair_tyres(&mut self) {
+        if let AnyCar::Faithful(c) = self {
+            c.repair_tyres();
+        }
+    }
+
+    /// Where wheel `i` meets the road and how hard it is skidding: (contact point, normal, skid factor, wheel attached).
+    /// None when the wheel is off the ground; faithful car only.
+    pub fn wheel_contact(&self, i: usize) -> Option<(Vec3, Vec3, f32, bool)> {
+        let AnyCar::Faithful(c) = self else { return None };
+        let w = &c.susp.wheels[i];
+        w.contact.on_ground.then(|| (w.contact.position, w.contact.normal, c.wheels[i].skid, !w.detached))
     }
 
     /// Seconds without traction (the vehicle's own air-time statistic); 0 for the legacy model.
@@ -240,12 +321,13 @@ impl AnyCar {
         }
     }
 
+    /// (impacts or crashes so far, crashed now). The faithful car without the old body box
+    /// reports its own crash state.
     pub fn crash_counts(&self) -> (u32, bool) {
-        let cm = match self {
-            AnyCar::Legacy(s) => s.crash_model.as_ref(),
-            AnyCar::Faithful(c) => c.crash_model.as_ref(),
-        };
-        cm.map_or((0, false), |m| (m.impact_count, m.crashed))
+        match self {
+            AnyCar::Legacy(s) => s.crash_model.as_ref().map_or((0, false), |m| (m.impact_count, m.crashed)),
+            AnyCar::Faithful(c) => c.crash_model.as_ref().map_or((c.crash.count, c.crash.crashing), |m| (m.impact_count, m.crashed)),
+        }
     }
 
     pub fn last_impact(&self) -> Option<Impact> {

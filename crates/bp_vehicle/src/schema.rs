@@ -63,6 +63,10 @@ pub const ENGINE: &[Field] = &[
     ("Differential", 0x8c, 4),
 ];
 
+// The four UNKNOWN_* drift words (0x40, 0x5C, 0x64, 0x70) are never read by the shipped code: no
+// VehicleAttribs.cpp drift-block read touches them. Their hashes were tested against about 37k decomp
+// identifiers and about 158k token-run/word-combination candidates with no match (see
+// research/vehicle/handling_fields.md), so they stay unnamed.
 pub const DRIFT_SIZE: usize = 0xa0;
 pub const DRIFT: &[Field] = &[
     ("DriftScaleToYawTorque", 0x0, 16),

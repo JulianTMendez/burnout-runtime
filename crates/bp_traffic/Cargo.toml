@@ -1,0 +1,11 @@
+[package]
+name = "bp_traffic"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+glam.workspace = true
+thiserror.workspace = true
+assets.workspace = true
+bp_vehicle.workspace = true
+bp_model.workspace = true

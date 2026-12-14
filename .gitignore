@@ -1,5 +1,13 @@
 /target
+/target-*
 /logs
 *.bundle
 *.BNDL
 /gamedata
+/shader_cache
+/shader_cache_hard
+/docs/lighting/
+/screenshot_*.png
+/aster-worlds.json
+
+/tools/audio/vgmstream/

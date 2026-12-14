@@ -9,8 +9,15 @@
 //! drift angle means the velocity points to the left of the car's nose.
 //!
 //! UNVERIFIED against the running original: the port is faithful to the documented logic, but
-//! nothing has been measured. Not implemented: collision-driven exits, AI forced drifts, the
-//! unresolved parameter fields (`GripFromSteering`, `GripFromBrake`, ...), surface grip.
+//! nothing has been measured. Not implemented: collision-driven exits (guard 5, VehiclePhysics.cpp:3679),
+//! the world-collision entry gate (`mi8NumWorldCollisions`, :3441), AI forced drifts and the held-drift
+//! flag (`mbForceDrift`), the DoMaintainSpeed/DoApplyTorque drift flags, surface grip.
+//! Parameter fields that the shipped physics never reads (checked against VehicleAttribs.cpp and
+//! VehiclePhysics.cpp): `GripFromSteering` (drift 0x60), `GripFromBrake` (0x68),
+//! `TimeForNaturalDrift` (0x18), and the four unnamed drift offsets 0x40/0x5C/0x64/0x70.
+//! Inertia: this module holds no inertia. Torque goes into `Motion::torque`; the host turns it into
+//! angular velocity with the body's world inverse inertia (`body::box_inverse_inertia`, which
+//! matches SimpleVehiclePhysics::SwitchAttribs phase 2, BrnSimpleVehiclePhysics.cpp:990-992).
 
 use glam::Vec3;
 
@@ -127,6 +134,66 @@ pub struct DriftControls {
     pub handbrake: f32,
 }
 
+/// `VehiclePhysics::UpdateHandBrake` (VehiclePhysics.cpp:3180, `@0x825CFA10`): the handbrake latch with its
+/// two timers. Every car runs it, drifting or not (the console runs it unconditionally every step), so
+/// `car::Car` owns one for cars without drift parameters and `DriftState` owns one for drifting cars.
+#[derive(Debug, Clone, Copy)]
+pub struct HandbrakeLatch {
+    /// `mbHandBrake` (+0x1358): the latch is engaged, and the handbrake lock applies.
+    pub engaged: bool,
+    /// TimeHandbrakeHasBeenOn (+0x1080 .z), capped at `HANDBRAKE_TIME_CAP`.
+    pub time_on: f32,
+    /// TimeSinceLastHandBrake (+0x1080 .w), capped at `HANDBRAKE_TIME_CAP`.
+    pub time_since: f32,
+}
+
+/// unk_82FB9080 <- flt_82005D9C (10000.0): the cap on both handbrake timers.
+pub const HANDBRAKE_TIME_CAP: f32 = 10_000.0;
+/// unk_82FB8B00 <- flt_8209D720 (0.275 s): a held handbrake releases after this long unless drifting.
+pub const HANDBRAKE_ONTIME_RELEASE: f32 = 0.275;
+
+impl HandbrakeLatch {
+    /// The reset state: released, and the last release a very long time ago (TimeSinceLastHandBrake = 10000).
+    pub fn new() -> Self {
+        HandbrakeLatch { engaged: false, time_on: 0.0, time_since: HANDBRAKE_TIME_CAP }
+    }
+
+    /// One step of `UpdateHandBrake`. `input` is `mfHandBrake` (0..1), `speed_mph` is `mfSpeedMPH`, and
+    /// `drifting` is `mu8DriftState != eDriftState_None`.
+    ///
+    /// Engaged: the on-time advances; under 0.1 input the handbrake releases when drifting, when the
+    /// on-time exceeds 0.275 s, or when the car has stopped (|mph| not above FLT_EPSILON). Released: under
+    /// 0.1 input (inclusive) the time since release advances; above 0.1 the latch engages and the on-time
+    /// restarts from zero.
+    pub fn update(&mut self, dt: f32, input: f32, speed_mph: f32, drifting: bool) {
+        if self.engaged {
+            self.time_on = (self.time_on + dt).min(HANDBRAKE_TIME_CAP);
+            if input < 0.1 {
+                let by_drift = drifting;
+                let by_on_time = self.time_on > HANDBRAKE_ONTIME_RELEASE;
+                // VehiclePhysics.cpp:3196-3207: `!(|mph| > FLT_EPSILON)`, so a NaN speed also releases.
+                let by_stopped = !(speed_mph.abs() > f32::EPSILON);
+                if by_drift || by_on_time || by_stopped {
+                    self.engaged = false;
+                    self.time_on = 0.0;
+                    self.time_since = 0.0;
+                }
+            }
+        } else if input <= 0.1 {
+            self.time_since = (self.time_since + dt).min(HANDBRAKE_TIME_CAP);
+        } else {
+            self.engaged = true;
+            self.time_on = 0.0;
+        }
+    }
+}
+
+impl Default for HandbrakeLatch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DriftState {
     pub dir: DriftDir,
@@ -136,9 +203,11 @@ pub struct DriftState {
     /// Seconds spent drifting; counts down (goes negative) while not drifting.
     pub time_drifting: f32,
     pub time_static_friction: f32,
+    /// The handbrake latch (`mbHandBrake`, +0x1358) and its two timers (`UpdateHandBrake`), kept as fields
+    /// that `handbrake_latch` / `update_handbrake` read and write as a `HandbrakeLatch`.
+    pub handbrake: bool,
     pub time_handbrake_on: f32,
     pub time_since_handbrake: f32,
-    pub handbrake: bool,
     /// Steering register: wheel angle (rad, positive = left), normalised steering (+ = right),
     /// the unclamped integrator, and the gas-let-off latch.
     pub steer_angle: f32,
@@ -165,9 +234,9 @@ impl DriftState {
             maintained_speed: 0.0,
             time_drifting: 0.0,
             time_static_friction: 0.0,
-            time_handbrake_on: 0.0,
-            time_since_handbrake: 10_000.0,
             handbrake: false,
+            time_handbrake_on: 0.0,
+            time_since_handbrake: HANDBRAKE_TIME_CAP,
             steer_angle: 0.0,
             steering: 0.0,
             prev_steering: 0.0,
@@ -193,6 +262,8 @@ impl DriftState {
 #[derive(Debug, Clone, Copy)]
 pub struct DriftContext {
     pub dt: f32,
+    /// DrivingMass (base record 0x104). The side force is `unscaled * mass * side_force_magnitude`
+    /// (VehiclePhysics.cpp:4058-4060, mBaseAttribs.mvMass.x). Must match the body mass.
     pub mass: f32,
     pub fwd: Vec3,
     pub up: Vec3,
@@ -233,26 +304,19 @@ fn signed_drift_angle_deg(fwd: Vec3, vel: Vec3, up: Vec3) -> f32 {
 }
 
 impl DriftState {
-    /// The game's handbrake latch with its release timers (input 0..1).
+    /// The game's handbrake latch with its release timers (input 0..1). Drifting releases it at once.
     pub fn update_handbrake(&mut self, dt: f32, input: f32, speed_mph: f32) {
-        if self.handbrake {
-            self.time_handbrake_on = (self.time_handbrake_on + dt).min(10_000.0);
-            if input < 0.1 {
-                let by_drift = self.is_drifting();
-                let by_on_time = self.time_handbrake_on > 0.275;
-                let by_stopped = speed_mph.abs() <= f32::EPSILON;
-                if by_drift || by_on_time || by_stopped {
-                    self.handbrake = false;
-                    self.time_handbrake_on = 0.0;
-                    self.time_since_handbrake = 0.0;
-                }
-            }
-        } else if input <= 0.1 {
-            self.time_since_handbrake = (self.time_since_handbrake + dt).min(10_000.0);
-        } else {
-            self.handbrake = true;
-            self.time_handbrake_on = 0.0;
-        }
+        let drifting = self.is_drifting();
+        let mut latch = self.handbrake_latch();
+        latch.update(dt, input, speed_mph, drifting);
+        self.handbrake = latch.engaged;
+        self.time_handbrake_on = latch.time_on;
+        self.time_since_handbrake = latch.time_since;
+    }
+
+    /// The handbrake latch of this drift state as a `HandbrakeLatch` value.
+    pub fn handbrake_latch(&self) -> HandbrakeLatch {
+        HandbrakeLatch { engaged: self.handbrake, time_on: self.time_handbrake_on, time_since: self.time_since_handbrake }
     }
 
     /// While drifting, remap the player's steering (asymmetric: helps hold the drift on throttle).
@@ -583,9 +647,11 @@ impl DriftState {
                 self.maintain_drift_speed(ctx, motion, c, speed_mps);
                 self.update_drift_scale(p, ctx, motion, c, abs_steering, speed_mph);
                 self.apply_drift_yaw(p, ctx, motion, c, abs_steering, abs_scale);
+                // C++ UpdateDrift (VehiclePhysics.cpp:4148) takes |DriftScale| BEFORE UpdateDriftState and
+                // passes that snapshot down ApplyDriftForces (:4191) to ApplyDriftLatForce (:4115), not the
+                // scale the drift-scale step just wrote. abs_scale is that snapshot.
                 if ctx.all_wheels_traction && ctx.any_wheel_on_ground && !self.handbrake {
-                    let scale = self.drift_scale.abs();
-                    self.apply_drift_lat_force(p, ctx, motion, c, scale, speed_mph);
+                    self.apply_drift_lat_force(p, ctx, motion, c, abs_scale, speed_mph);
                 }
             }
         } else {
@@ -755,5 +821,26 @@ mod tests {
         // FacingLeft with full gas and neutral steering biases toward +capped scale
         let m = s.modify_controls(&p, c);
         assert!((m.steering - p.capped_scale).abs() < 1e-5, "{}", m.steering);
+    }
+
+    #[test]
+    fn lateral_force_uses_the_drift_scale_from_before_the_step() {
+        // Natural decay (no steering, no pedals) drives DriftScale to 0 inside the step. The C++
+        // lateral force reads the |DriftScale| snapshot taken before UpdateDriftState, so the side
+        // force is still produced in that step (VehiclePhysics.cpp:4148 -> ApplyDriftLatForce).
+        let mut p = DriftParams::placeholder();
+        p.natural_drift_decay = 1000.0;
+        let mut s = DriftState::new(&p);
+        s.dir = DriftDir::FacingLeft;
+        s.drift_scale = 0.5;
+        s.maintained_speed = 30.0;
+        s.time_since_handbrake = 10_000.0;
+        let c = DriftControls { gas: 0.0, brake: 0.0, steering: 0.0, handbrake: 0.0 };
+        let mut m = Motion { lin_vel: Vec3::new(10.0, 0.0, 20.0), ang_vel: Vec3::ZERO, force: Vec3::ZERO, torque: Vec3::ZERO };
+        s.update_drift(&p, &ctx(1.0 / 60.0), &mut m, &c, 22.4 * MPS_TO_MPH);
+        assert!(s.is_drifting());
+        assert!(s.drift_scale.abs() < 1e-6, "scale should have decayed to 0: {}", s.drift_scale);
+        assert!(m.force.length() > 0.0, "side force must use the pre-step scale");
+        assert!(s.side_force_mag > 0.0);
     }
 }

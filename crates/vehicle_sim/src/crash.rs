@@ -10,8 +10,12 @@
 //!   counter) and reads `CrashSpeedMPS` (collision record, lane 0; the vault stores mph) to decide
 //!   when a car crashes. `CarAngularImpulseScale` (lane 1) only scales car-vs-car impulses, so it
 //!   is unused here. (STRONG, from the behaviour notes of the original.)
-//! - Restitution, friction, the sample grid and the "closing speed >= crash speed" wall crash
-//!   rule are this runtime's own placeholders (UNKNOWN for the original). No deformation yet.
+//! - Restitution and friction now come from the original's world contact material
+//!   (`CrashParams::from_collision_mph`). The sample grid, the penetration cap `max_push` and the
+//!   "closing speed >= crash speed" wall rule are this runtime's own (UNKNOWN for the original).
+//!   NOTE: in the original, `CrashSpeedMPS` is consumed by the car-vs-car crash test
+//!   (`ShouldRaceCarCrashOnCarImpact`, BrnVehicleManager_RaceCarTrafficContact.cpp:173); no
+//!   world-contact use was found. World crashes use the thresholds in `crash_state`.
 
 use glam::{Quat, Vec3};
 
@@ -33,9 +37,38 @@ pub struct CrashParams {
     pub max_push: f32,
 }
 
+/// Crash speed used when a vault has a handling record but no collision record:
+/// `KF_CRASH_SPEED_MPH` = 150 mph, the default `VehicleAttribs::SetupAttribs` leaves in
+/// `mCollisionAttribs` (GameSource/Physics/VehicleManager/VehiclePhysics/VehicleAttribs.cpp:250, :683).
+pub const DEFAULT_CRASH_SPEED_MPH: f32 = 150.0;
+
+/// Engine-wide MPH to m/s factor (VehicleAttribs.cpp:246, `KF_MPH_TO_MPS` = 0.447039992).
+pub const MPH_TO_MPS: f32 = 0.447_039_99;
+
 impl CrashParams {
+    /// Placeholder values for when the car's data is missing. `restitution`, `friction` and
+    /// `max_push` are NOT from the original (see `from_collision_mph`).
     pub fn placeholder() -> Self {
         CrashParams { restitution: 0.25, friction: 0.35, crash_speed_mps: None, max_push: 0.35 }
+    }
+
+    /// The car's own crash data. `crash_speed_mph` is the collision record's `CrashSpeed` (lane 0,
+    /// authored in mph, converted to m/s at VehicleAttribs.cpp:871-872).
+    ///
+    /// - `restitution` = 0: a car-vs-world impulse is zero-restitution outside Showtime
+    ///   (`GetVehicleWorldRestitution` @0x825E0C78 returns 0, GameSource/Physics/DeformationManager/
+    ///   DeformationPhysics/BrnDeformableObject.cpp:507; the sensor impulse path uses e = 0 at :146-154).
+    /// - `friction` = 0.4: dynamic friction of the world rigid-body contact material
+    ///   (BrnPhysicsModuleBridgeFunctions.cpp:1074; BrnDeformableObject_Contacts.cpp:159, 0.4).
+    /// - `max_push` stays a placeholder: the original pushes out by the full remaining depth
+    ///   (no cap found).
+    pub fn from_collision_mph(crash_speed_mph: f32) -> Self {
+        CrashParams {
+            restitution: 0.0,
+            friction: 0.4,
+            crash_speed_mps: Some(crash_speed_mph * MPH_TO_MPS),
+            max_push: Self::placeholder().max_push,
+        }
     }
 }
 
@@ -186,5 +219,33 @@ impl CrashModel {
                 self.last_impact = Some(imp);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn carbb1gt_crash_speed_is_90_mph_in_mps() {
+        // VEH_CARBB1GT_AT.BIN collision record lane 0 = 90 (bp-veh show CARBB1GT)
+        let p = CrashParams::from_collision_mph(90.0);
+        let mps = p.crash_speed_mps.expect("crash speed set");
+        assert!((mps - 40.2336).abs() < 1e-3, "{mps}");
+    }
+
+    #[test]
+    fn default_crash_speed_is_150_mph() {
+        let p = CrashParams::from_collision_mph(DEFAULT_CRASH_SPEED_MPH);
+        assert!((p.crash_speed_mps.unwrap() - 67.0559).abs() < 1e-3);
+    }
+
+    #[test]
+    fn car_world_material_is_zero_restitution_and_mu_0_4() {
+        let p = CrashParams::from_collision_mph(90.0);
+        assert_eq!(p.restitution, 0.0);
+        assert_eq!(p.friction, 0.4);
+        // no original cap was found; the placeholder stays
+        assert_eq!(p.max_push, CrashParams::placeholder().max_push);
     }
 }

@@ -8,8 +8,15 @@ name = "bp-viewer"
 path = "src/main.rs"
 
 [dependencies]
+tracing-subscriber.workspace = true
+sha2.workspace = true
+flate2.workspace = true
+crc32fast.workspace = true
 bp_ice.workspace = true
 bp_camera.workspace = true
+bp_pfx.workspace = true
+bp_lion.workspace = true
+bp_spark.workspace = true
 assets.workspace = true
 bundle.workspace = true
 bp_model.workspace = true
@@ -17,6 +24,8 @@ bp_texture.workspace = true
 bp_material.workspace = true
 platform.workspace = true
 renderer.workspace = true
+bp_shader.workspace = true
+serde_json.workspace = true
 winit.workspace = true
 glam.workspace = true
 clap.workspace = true
@@ -28,4 +37,30 @@ bp_deform.workspace = true
 bp_world.workspace = true
 collision_bp.workspace = true
 vehicle_sim.workspace = true
+bp_police.workspace = true
 rodio = { version = "0.22.2", default-features = false, features = ["playback"] }
+
+bp_traffic.workspace = true
+bp_ai.workspace = true
+bp_runtime.workspace = true
+bp_events.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+winit = { workspace = true, features = ["android-native-activity"] }
+tracing-subscriber.workspace = true
+tracing-appender.workspace = true
+paranoid-android = "0.2"
+# dlopen/dlsym for the thermal and display-rate NDK calls (perf.rs); already in the tree through winit
+libc = "0.2"
+
+[[bin]]
+name = "bp-audio-check"
+path = "src/audio_check.rs"
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+gilrs = "0.11.2"
+
+[[bin]]
+name = 'bp-world-editor'
+path = 'src/world_editor_main.rs'
+

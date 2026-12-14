@@ -8,9 +8,6 @@ name = "burnout_runtime"
 path = "src/main.rs"
 
 [dependencies]
-platform.workspace = true
-renderer.workspace = true
-winit.workspace = true
-clap.workspace = true
 anyhow.workspace = true
-tracing.workspace = true
+viewer.workspace = true
+platform.workspace = true

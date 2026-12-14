@@ -51,6 +51,10 @@ pub mod semantic {
     pub const POSITION: u32 = 1;
     pub const NORMAL: u32 = 3;
     pub const UV0: u32 = 6;
+    /// Second texture coordinate set (float2; the lightmap UVs of lightmapped world meshes).
+    pub const UV1: u32 = 7;
+    /// Surface tangent (float3) on normal-mapped meshes: after the normal and before the first UV set.
+    pub const TANGENT: u32 = 21;
     /// 4-byte element (format 5); LIKELY a baked vertex colour, byte order UNKNOWN.
     pub const COLOR: u32 = 0x0e;
     /// Skin weights (format 8, 4 bytes) on deformable vehicle parts; always paired with a 0x0e
@@ -111,6 +115,8 @@ impl VertexDescriptor {
 
 #[derive(Debug, Clone)]
 pub struct Mesh {
+    /// Authored pane exclusion bits (RenderableMesh::mu8Flags).
+    pub flags: u8,
     pub start_index: u32,
     pub num_vertices: u32,
     pub base_vertex: u32,
@@ -154,6 +160,7 @@ impl Renderable {
                 return Err(ModelError::Primitive(prim));
             }
             let mesh = Mesh {
+                flags: *main.get(m + 0x5f).ok_or(ModelError::Short { what: "mesh flags", at: m + 0x5f, need: 1, have: main.len() })?,
                 start_index: r.u32(m + 0x48)?,
                 num_vertices: r.u32(m + 0x4C)?,
                 base_vertex: r.u32(m + 0x50)?,
@@ -263,12 +270,20 @@ pub struct Part {
 ///   word3 = extra-part count  word4 = offset of extra-part array (12-byte entries)
 ///   word5 = offset of 4x4 matrices (0x40 bytes each).
 /// Each slot of the part array is an import (model); its pre-patch value is the
-/// matrix index. Extra entries: { model import, u32 a, u32 b } where `a` is
-/// used as the matrix index (UNVERIFIED: `b` as index put stray plates and strips
-/// off the body; `a` places them inside it, but their true role is unknown).
+/// matrix index. Extra entries are source ShatteredGlassPart records: { model import, body-part index,
+/// glass part type (16..23) }. They replace intact windows when cracked and disappear when smashed.
+#[derive(Debug, Clone)]
+pub struct FracturedGlassPart {
+    pub model: u64,
+    pub body_part: usize,
+    pub part_type: u32,
+    pub matrix: [f32; 16],
+}
+
 #[derive(Debug, Clone)]
 pub struct GraphicsSpec {
     pub parts: Vec<Part>,
+    pub fractured_glass: Vec<FracturedGlassPart>,
 }
 
 impl GraphicsSpec {
@@ -292,13 +307,19 @@ impl GraphicsSpec {
                 parts.push(Part { model, matrix: matrix(i)? });
             }
         }
+        // The extra table is ShatteredGlassPart, not additional intact body geometry.
+        // ARTIST RenderRaceCar draws these only for cracked (not smashed) panes, at LOD 0.
+        let mut fractured_glass = Vec::new();
         for k in 0..extra_count {
             if let Some(model) = import_at(imports, extra + k * 12) {
                 let idx = r.u32(extra + k * 12 + 4)? as usize;
-                parts.push(Part { model, matrix: matrix(idx)? });
+                let part_type = r.u32(extra + k * 12 + 8)?;
+                if idx < count && (16..24).contains(&part_type) {
+                    fractured_glass.push(FracturedGlassPart { model, body_part: idx, part_type, matrix: matrix(idx)? });
+                }
             }
         }
-        Ok(GraphicsSpec { parts })
+        Ok(GraphicsSpec { parts, fractured_glass })
     }
 }
 
@@ -310,6 +331,10 @@ pub struct DecodedMesh {
     pub positions: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
     pub uvs: Vec<[f32; 2]>,
+    /// Second UV set per vertex ([0, 0] when the mesh has none).
+    pub uvs1: Vec<[f32; 2]>,
+    /// Tangent per vertex ([0, 0, 0] when the mesh has none).
+    pub tangents: Vec<[f32; 3]>,
     /// Raw 4 bytes of the colour element (255,255,255,255 when the mesh has none).
     pub colors: Vec<[u8; 4]>,
     pub indices: Vec<u32>,
@@ -387,6 +412,8 @@ fn decode_with_layout(r: &Renderable, m: &Mesh, stride: u32, d: &VertexDescripto
     let po = d.find(semantic::POSITION)?.offset;
     let no = d.find(semantic::NORMAL).map(|e| e.offset);
     let uo = d.find(semantic::UV0).map(|e| e.offset);
+    let u1 = d.find(semantic::UV1).filter(|e| e.format == format::FLOAT2).map(|e| e.offset);
+    let to = d.find(semantic::TANGENT).filter(|e| e.format == format::FLOAT3).map(|e| e.offset);
     let co = d.find(semantic::COLOR).filter(|e| e.format == 5).map(|e| e.offset);
     let skin_off = d.find(semantic::SKIN_WEIGHTS).filter(|e| e.format == 8).map(|e| e.offset).zip(co);
     let mut out = DecodedMesh::default();
@@ -394,6 +421,8 @@ fn decode_with_layout(r: &Renderable, m: &Mesh, stride: u32, d: &VertexDescripto
         out.positions.push(r.read_f32s::<3>(stride, v, po)?);
         out.normals.push(no.and_then(|o| r.read_f32s::<3>(stride, v, o)).unwrap_or([0.0, 1.0, 0.0]));
         out.uvs.push(uo.and_then(|o| r.read_f32s::<2>(stride, v, o)).unwrap_or([0.0, 0.0]));
+        out.uvs1.push(u1.and_then(|o| r.read_f32s::<2>(stride, v, o)).unwrap_or([0.0, 0.0]));
+        out.tangents.push(to.and_then(|o| r.read_f32s::<3>(stride, v, o)).unwrap_or([0.0, 0.0, 0.0]));
         if let Some((wo, io)) = skin_off {
             let (w, i) = (r.read_bytes4(stride, v, wo)?, r.read_bytes4(stride, v, io)?);
             out.skin.push(SkinVertex { index: [i[0], i[1], i[2]], weight: [w[0], w[1]] });
@@ -450,10 +479,47 @@ mod tests {
     }
 
     #[test]
+    fn renderable_retains_authored_pane_exclusion_flags() {
+        let mut main = vec![0u8; 0x120];
+        main[0x10..0x12].copy_from_slice(&11u16.to_le_bytes());
+        main[0x12..0x14].copy_from_slice(&2u16.to_le_bytes());
+        for (at, value) in [(0x14, 0x30u32), (0x24, 0x38), (0x30, 0x40), (0x34, 0xb0), (0x80, 4), (0xf0, 4)] {
+            main[at..at+4].copy_from_slice(&value.to_le_bytes());
+        }
+        main[0x40+0x5f] = 0x10;
+        main[0xb0+0x5f] = 0x20;
+        let renderable = Renderable::parse(&main, &[], &[]).unwrap();
+        assert_eq!(renderable.meshes.iter().map(|m| m.flags).collect::<Vec<_>>(), [0x10, 0x20]);
+        // A smashed pane removes every flagged layer; other panes remain drawable.
+        assert_eq!(renderable.meshes.iter().filter(|m| m.flags & 0x10 == 0).count(), 1);
+    }
+
+    #[test]
     fn rejects_short_and_bad_version() {
         assert!(Renderable::parse(&[0; 8], &[], &[]).is_err());
         let mut m = vec![0u8; 0x40];
         m[0x10] = 9;
         assert!(matches!(Renderable::parse(&m, &[], &[]), Err(ModelError::Version(9))));
+    }
+}
+
+#[cfg(test)]
+mod fractured_glass_tests {
+    use super::*;
+    #[test]
+    fn replacement_glass_is_not_an_always_visible_body_part() {
+        let mut main = vec![0u8;112];
+        for (offset,value) in [(0,3u32),(4,1),(8,32),(12,1),(16,36),(20,48),(40,0),(44,17)] {
+            main[offset..offset+4].copy_from_slice(&value.to_le_bytes());
+        }
+        for k in [0usize,5,10,15] { main[48+k*4..52+k*4].copy_from_slice(&1.0f32.to_le_bytes()); }
+        let spec = GraphicsSpec::parse(&main, &[(100,32),(200,36)]).unwrap();
+        assert_eq!(spec.parts.len(),1);
+        assert_eq!(spec.parts[0].model,100);
+        assert_eq!(spec.fractured_glass.len(),1);
+        assert_eq!(spec.fractured_glass[0].model,200);
+        assert_eq!(spec.fractured_glass[0].body_part,0);
+        assert_eq!(spec.fractured_glass[0].part_type,17);
+        assert_eq!(spec.fractured_glass[0].matrix,spec.parts[0].matrix);
     }
 }

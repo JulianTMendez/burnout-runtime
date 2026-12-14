@@ -2,13 +2,15 @@
 //! entry across every bundle in the game directory, and loads resources on
 //! demand. Read-only; caches whole bundle files in memory.
 
+pub mod area;
+pub mod flip;
+
 use bundle::{Bundle, BundleError, ENTRY_LEN, HEADER_LEN};
 use std::{
-    cell::RefCell,
     collections::{HashMap, VecDeque},
     io::Read,
     path::{Path, PathBuf},
-    rc::Rc,
+    sync::{Arc, Mutex},
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -39,18 +41,28 @@ pub struct Install {
     pub files: Vec<PathBuf>,
     /// id -> [(file index, entry index, type id)]
     index: HashMap<u64, Vec<(u32, u32, u32)>>,
-    cache: RefCell<Cache>,
+    /// Shared by the main thread and the model-loading worker: held only to look up or insert a file, never while
+    /// reading one.
+    cache: Mutex<Cache>,
 }
 
 /// Bundle files kept in memory, evicted oldest-first above `CACHE_LIMIT` bytes.
 #[derive(Default)]
 struct Cache {
-    files: HashMap<u32, Rc<Vec<u8>>>,
+    files: HashMap<u32, Arc<Vec<u8>>>,
     order: VecDeque<u32>,
     bytes: usize,
 }
 
-const CACHE_LIMIT: usize = 768 << 20;
+const DEFAULT_CACHE_LIMIT: usize = 768 << 20;
+
+/// Bytes of bundle files kept in memory: `BP_ASSET_CACHE_MB` megabytes, else 768 MB (a phone sets a small one).
+fn cache_limit() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("BP_ASSET_CACHE_MB").ok().and_then(|v| v.parse::<usize>().ok()).map_or(DEFAULT_CACHE_LIMIT, |mb| mb << 20)
+    })
+}
 
 impl Install {
     /// Scan every bundle header under `root` (skipping the third-party
@@ -71,7 +83,7 @@ impl Install {
         }
         tracing::info!("indexed {} bundles, {} resource ids", bundles.len(), index.len());
         let files = files;
-        Ok(Install { root: root.to_path_buf(), files, index, cache: RefCell::new(Cache::default()) })
+        Ok(Install { root: root.to_path_buf(), files, index, cache: Mutex::new(Cache::default()) })
     }
 
     pub fn file_index(&self, relative: &str) -> Option<u32> {
@@ -93,18 +105,22 @@ impl Install {
         self.index.len()
     }
 
-    fn bytes(&self, file: u32) -> Result<Rc<Vec<u8>>, AssetError> {
-        if let Some(b) = self.cache.borrow().files.get(&file) {
+    fn bytes(&self, file: u32) -> Result<Arc<Vec<u8>>, AssetError> {
+        if let Some(b) = self.cache.lock().unwrap_or_else(|e| e.into_inner()).files.get(&file) {
             return Ok(b.clone());
         }
         let path = &self.files[file as usize];
         let data = std::fs::read(path).map_err(|source| AssetError::Io { path: path.clone(), source })?;
-        let rc = Rc::new(data);
-        let mut c = self.cache.borrow_mut();
+        let rc = Arc::new(data);
+        let mut c = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(b) = c.files.get(&file) {
+            // another thread read it meanwhile
+            return Ok(b.clone());
+        }
         c.bytes += rc.len();
         c.order.push_back(file);
         c.files.insert(file, rc.clone());
-        while c.bytes > CACHE_LIMIT && c.order.len() > 1 {
+        while c.bytes > cache_limit() && c.order.len() > 1 {
             if let Some(old) = c.order.pop_front() {
                 if let Some(v) = c.files.remove(&old) {
                     c.bytes -= v.len();

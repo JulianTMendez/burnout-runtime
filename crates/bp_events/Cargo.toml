@@ -1,0 +1,13 @@
+[package]
+name = "bp_events"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+glam.workspace = true
+anyhow.workspace = true
+bp_runtime.workspace = true
+vehicle_sim.workspace = true
+assets.workspace = true
+bp_traffic.workspace = true
+bp_ai.workspace = true

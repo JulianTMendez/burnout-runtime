@@ -10,7 +10,18 @@
 //! operations and constants (quoted from the original's image by the notes); the things not
 //! ported yet are listed in `research/camera.md`.
 
+pub mod bumper;
+pub mod bystander;
+pub mod camera_cycle;
 pub mod crash;
+pub mod fx;
+pub mod gyro;
+pub mod hit_traffic;
+pub mod impact_slomo;
+pub mod intro;
+pub mod loose_attachment;
+pub mod shot_player;
+pub mod takedown;
 
 use glam::{Mat3, Quat, Vec3};
 

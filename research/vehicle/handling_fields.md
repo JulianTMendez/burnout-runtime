@@ -215,3 +215,29 @@ Names marked `UNKNOWN_<hash>` have a known offset but no recovered name. Integer
 | off | size | field | CARBB1GT | min | median | max |
 |---|---|---|---|---|---|---|
 | 0x000 | 16 | UNKNOWN_9106817ebf35feae | (90, 0, 0) | | | |
+
+## Drift unknowns and two shipped-code readings (analysis)
+
+Name recovery method: the 64-bit name hash is lookup8 with seed 0xABCDEF0011223344 (`bp_ice::hash_key`,
+ported to Python and checked against the three known class keys). Candidates were tested against the four
+drift hashes, so an exact match would name the field:
+- every identifier under `GameSource/Physics` and `GameSource/AttribSys` plus `Vehicle*` (about 37.8k);
+- every contiguous token run of those identifiers, CamelCase-joined with the `KF_`/`m`/`mv` prefixes stripped
+  (about 159k);
+- 1-3 word combinations from 107 drift/physics words (about 1.24M).
+No match. The generated class `physicsvehicledriftattribs.h` has no member names (constructor only), so the
+C++ side gives only offsets. The four words are therefore left as `UNKNOWN_<hash>`.
+
+Drift record offsets that the shipped code reads (VehicleAttribs.cpp:1017-1100) cover every named drift field
+except the four unknowns and `NaturalDriftStartSlip` (0x44) and `InitialDriftPushScaleLimit` (0x54). No reader
+of the drift record exists outside VehicleAttribs.cpp. So 0x40/0x5C/0x64/0x70 do not affect the physics as shipped.
+
+Other fields the shipped code streams but never reads (checked with grep over VehiclePhysics.cpp):
+`GripFromSteering` (0x60), `GripFromBrake` (0x68), `TimeForNaturalDrift` (0x18); only `DriftTorqueFallOff` (0x78)
+is read, at VehiclePhysics.cpp:3922.
+
+Misleading names in the drift and base records (the hash names are right; the code uses the word for another role):
+- drift 0x74 `ForcedDriftStartSlip` is read as the counter-steer torque scale (VehicleAttribs.cpp:1087, VehiclePhysics.cpp:3948).
+- drift 0x58 `InitialDriftPushDynamicInc` is read as the max power-slide factor (VehicleAttribs.cpp:1092, VehiclePhysics.cpp:4036).
+- base 0x20 `CoMOffset.x` is read as the drift gas-let-off torque kick (VehicleAttribs.cpp:851-852, "AS SHIPPED").
+  This explains the CoMOffset.x anomaly in `research/formats/attribsys.md`: on CARBB1GT it is 5000, which is the kick torque, not a centre-of-mass offset.

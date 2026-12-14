@@ -52,6 +52,11 @@ pub mod el {
     pub const LENS_LENGTH: usize = 9;
     pub const CAMERA_BLEND_AMOUNT: usize = 10;
     pub const CAMERA_LAG_AMOUNT: usize = 11;
+    pub const NEAR_FOCUS: usize = 12;
+    pub const FAR_FOCUS: usize = 13;
+    pub const BLUR_FALLOFF: usize = 14;
+    pub const BLUR_INTENSITY: usize = 15;
+    pub const TANGENT_RAWFOCUS: usize = 16;
     pub const SHAKE_AMPLITUDE: usize = 17;
     pub const SHAKE_FREQUENCY: usize = 18;
     pub const TIME_SCALE: usize = 19;
@@ -73,6 +78,8 @@ pub mod el {
     pub const CONSTRAIN_TO_WORLD: usize = 35;
     pub const BLEND_CURVE: usize = 36;
     pub const INTERPOLATE_TYPE: usize = 37;
+    pub const CUBIC_RAWFOCUS: usize = 38;
+    pub const RAWFOCUS_OVERRIDE: usize = 39;
     pub const SHAKE_TYPE: usize = 40;
     pub const EVENT_TAG: usize = 41;
     pub const OVERLAY: usize = 42;

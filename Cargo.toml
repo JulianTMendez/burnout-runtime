@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
-members = ["crates/platform", "crates/bundle", "crates/bp_texture", "crates/bp_model", "crates/bp_material", "crates/bp_vehicle", "crates/bp_camera", "crates/bp_ice", "crates/bp_deform", "crates/bp_world", "crates/collision_bp", "crates/vehicle_sim", "crates/attrib_sys", "crates/assets", "crates/viewer", "crates/renderer", "crates/app", "crates/tools"]
+default-members = ["crates/app"]
+members = ["crates/bp_runtime", "crates/bp_events", "crates/bp_ai", "crates/bp_police", "crates/bp_traffic", "crates/platform", "crates/bundle", "crates/bp_texture", "crates/bp_model", "crates/bp_material", "crates/bp_vehicle", "crates/bp_camera", "crates/bp_ice", "crates/bp_pfx", "crates/bp_lion", "crates/bp_spark", "crates/bp_deform", "crates/bp_world", "crates/collision_bp", "crates/vehicle_sim", "crates/attrib_sys", "crates/assets", "crates/viewer", "crates/renderer", "crates/bp_shader", "crates/app", "crates/tools", "crates/android"]
 
 [workspace.package]
 version = "0.1.0"
@@ -27,10 +28,15 @@ pollster = "0.4"
 glam = "0.30"
 bundle = { path = "crates/bundle" }
 bp_texture = { path = "crates/bp_texture" }
+bp_ai = { path = "crates/bp_ai" }
+bp_police = { path = "crates/bp_police" }
 bp_model = { path = "crates/bp_model" }
 bp_material = { path = "crates/bp_material" }
 bp_camera = { path = "crates/bp_camera" }
 bp_ice = { path = "crates/bp_ice" }
+bp_pfx = { path = "crates/bp_pfx" }
+bp_lion = { path = "crates/bp_lion" }
+bp_spark = { path = "crates/bp_spark" }
 bp_deform = { path = "crates/bp_deform" }
 bp_vehicle = { path = "crates/bp_vehicle" }
 bp_world = { path = "crates/bp_world" }
@@ -41,3 +47,15 @@ assets = { path = "crates/assets" }
 png = "0.17"
 platform = { path = "crates/platform" }
 renderer = { path = "crates/renderer" }
+bp_shader = { path = "crates/bp_shader" }
+
+bp_traffic = { path = "crates/bp_traffic" }
+bp_runtime = { path = "crates/bp_runtime" }
+bp_events = { path = "crates/bp_events" }
+viewer = { path = "crates/viewer" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+debug = false

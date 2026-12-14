@@ -47,7 +47,21 @@ path = "src/bin/bp_vault.rs"
 name = "bp-skin"
 path = "src/bin/bp_skin.rs"
 
+[[bin]]
+name = "bp-traffic"
+path = "src/bin/bp_traffic.rs"
+
+[[bin]]
+name = "bp-city"
+path = "src/bin/bp_city/main.rs"
+
 [dependencies]
+bp_world.workspace = true
+bp_events.workspace = true
+bp_ai.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
 bp_ice.workspace = true
 attrib_sys.workspace = true
 assets.workspace = true
@@ -61,3 +75,6 @@ bp_deform.workspace = true
 png.workspace = true
 clap.workspace = true
 anyhow.workspace = true
+
+bp_traffic.workspace = true
+glam.workspace = true

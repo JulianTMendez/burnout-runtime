@@ -31,3 +31,14 @@ Measured (RTX 2060, release build, `--autofly`): flying 6 km across the city at 
 Meshes whose first texture is a tiny pure-white swatch (308 meshes in a 150 m sample) are hidden by default: they are proxy slabs hiding the real road surface (`--show-white` to keep). Textures whose alpha is partly clear are alpha-tested (foliage, fences); HEURISTIC, since some textures store other data in alpha.
 
 Controls: `F` toggles the fly camera (WASD, Q/E down/up, Shift fast, drag to look), `G`/`N`/`1-4` shading modes, `V` vertex colours, `[`/`]` LOD bias.
+
+## Which track units are drawn (PVS and backdrop stand-ins)
+
+Evidence: `PVSModule::Update` (0x822EE050), `ZoneList::GetFirstZoneForPoint` (0x822BADA8), `Zone::IsPointInZone` (0x822BAB60), `WorldEntityModule::UpdateStream` (0x822F9740), `LoadBackdropForZone` (0x822EDBC8), `UpdateBackdropSceneEntities` (0x822D8730), `CgsGraphics::Instance`.
+
+- `PVS.BNDL` holds one `ZoneList` (type 0xB000): 369 convex four-corner polygons on the ground plane (x, z). A zone's 64-bit id has the track unit number in its low half. Each zone lists neighbours (all "unsafe" in the shipped data, flags 1 = render, 3 = render + immediate). The PC bundle keeps the console layout with 32-bit block-relative pointers (`bp_world::pvs`).
+- Each frame the console finds the zone of the player's car and asks the world graphics streamer for that zone and all its neighbours (about 25 units). Units outside the set are not drawn at all.
+- A unit's instance list (type 0x23; header: array offset, total entries, complete entries) has the complete instances first and then backdrop stand-ins: coarse copies of geometry that belongs to another unit (`Instance +0x04` = that unit, 0xFFFF = none). Only the stand-ins of the player's own unit are in the scene, and a stand-in is removed while the unit it represents is resident.
+- 38,971 of the 81,469 instances in the install are stand-ins. The coarse landscape model 0x74cbd431 is one of them (a stand-in for unit 206, listed in 25 other units). Drawing stand-ins together with the real units was the "blotchy ground over the real road" artefact; no depth bias is involved.
+- `Instance +0x0C` (`mfMaxDrawDistanceSq`) is zero throughout the shipped data, so it culls nothing.
+- Viewer: the player is the car, else the camera; `--no-pvs` draws everything in range as before.

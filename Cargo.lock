@@ -82,7 +82,7 @@ dependencies = [
  "log",
  "ndk",
  "ndk-context",
- "ndk-sys",
+ "ndk-sys 0.6.0+11769913",
  "num_enum",
  "thiserror 2.0.21",
 ]
@@ -163,11 +163,8 @@ name = "app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "clap",
  "platform",
- "renderer",
- "tracing",
- "winit",
+ "viewer",
 ]
 
 [[package]]
@@ -202,6 +199,7 @@ name = "assets"
 version = "0.1.0"
 dependencies = [
  "bundle",
+ "glam",
  "thiserror 2.0.21",
  "tracing",
 ]
@@ -289,6 +287,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "bp_ai"
+version = "0.1.0"
+dependencies = [
+ "glam",
+]
+
+[[package]]
 name = "bp_camera"
 version = "0.1.0"
 dependencies = [
@@ -305,10 +310,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "bp_events"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "assets",
+ "bp_ai",
+ "bp_runtime",
+ "bp_traffic",
+ "glam",
+ "vehicle_sim",
+]
+
+[[package]]
 name = "bp_ice"
 version = "0.1.0"
 dependencies = [
  "attrib_sys",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "bp_lion"
+version = "0.1.0"
+dependencies = [
+ "glam",
  "thiserror 2.0.21",
 ]
 
@@ -324,9 +350,76 @@ dependencies = [
 ]
 
 [[package]]
+name = "bp_pfx"
+version = "0.1.0"
+dependencies = [
+ "attrib_sys",
+ "bp_ice",
+ "bundle",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "bp_police"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bp_ai",
+ "glam",
+ "serde",
+ "serde_json",
+ "tracing",
+]
+
+[[package]]
+name = "bp_runtime"
+version = "0.1.0"
+dependencies = [
+ "bp_world",
+ "collision_bp",
+ "glam",
+ "serde",
+ "serde_json",
+ "vehicle_sim",
+]
+
+[[package]]
+name = "bp_shader"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bundle",
+ "clap",
+ "serde",
+ "serde_json",
+ "tracing",
+]
+
+[[package]]
+name = "bp_spark"
+version = "0.1.0"
+dependencies = [
+ "attrib_sys",
+ "bp_ice",
+ "bundle",
+ "glam",
+]
+
+[[package]]
 name = "bp_texture"
 version = "0.1.0"
 dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "bp_traffic"
+version = "0.1.0"
+dependencies = [
+ "assets",
+ "bp_model",
+ "bp_vehicle",
+ "glam",
  "thiserror 2.0.21",
 ]
 
@@ -341,10 +434,15 @@ dependencies = [
 name = "bp_world"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "assets",
  "bp_material",
  "bp_model",
  "bp_texture",
+ "collision_bp",
+ "glam",
+ "serde",
+ "serde_json",
  "tracing",
 ]
 
@@ -360,6 +458,14 @@ version = "0.1.0"
 dependencies = [
  "flate2",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "burnout-android"
+version = "0.1.0"
+dependencies = [
+ "viewer",
+ "winit",
 ]
 
 [[package]]
@@ -798,6 +904,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "fnv"
+version = "1.0.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
+
+[[package]]
 name = "foldhash"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -895,6 +1007,40 @@ dependencies = [
  "cfg-if",
  "libc",
  "r-efi 6.0.0",
+]
+
+[[package]]
+name = "gilrs"
+version = "0.11.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "902fb00d3f6398e635be22e5c837b303c501835cca7ac11a47bba138f7aafdd8"
+dependencies = [
+ "fnv",
+ "gilrs-core",
+ "log",
+ "uuid",
+ "vec_map",
+]
+
+[[package]]
+name = "gilrs-core"
+version = "0.6.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc7f0ce6237abcc0523f2a5502b1e3fe5802daaae47ac14e166fe49551301ea9"
+dependencies = [
+ "inotify",
+ "js-sys",
+ "libc",
+ "libudev-sys",
+ "log",
+ "nix",
+ "objc2-core-foundation",
+ "objc2-io-kit",
+ "uuid",
+ "vec_map",
+ "wasm-bindgen",
+ "web-sys",
+ "windows 0.62.2",
 ]
 
 [[package]]
@@ -1039,6 +1185,26 @@ checksum = "cc4e190f5d26ca7051642629da2c52fc03bde85a03197c99408dcd291734c855"
 dependencies = [
  "equivalent",
  "hashbrown 0.17.1",
+]
+
+[[package]]
+name = "inotify"
+version = "0.11.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4cc00ea907cab49550b7da656f80ebb97be1b997d931fbcd28d39734e17ce592"
+dependencies = [
+ "bitflags 2.13.2",
+ "inotify-sys",
+ "libc",
+]
+
+[[package]]
+name = "inotify-sys"
+version = "0.1.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c033f80b2c113cdf91ab7a33faa9cbc014726dcad99880c8609af2a370edf37d"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
@@ -1206,6 +1372,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "libudev-sys"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3c8469b4a23b962c1396b9b451dda50ef5b283e8dd309d69033475fa9b334324"
+dependencies = [
+ "libc",
+ "pkg-config",
+]
+
+[[package]]
 name = "linux-raw-sys"
 version = "0.4.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1350,7 +1526,7 @@ dependencies = [
  "bitflags 2.13.2",
  "jni-sys 0.3.1",
  "log",
- "ndk-sys",
+ "ndk-sys 0.6.0+11769913",
  "num_enum",
  "raw-window-handle",
  "thiserror 1.0.69",
@@ -1364,11 +1540,32 @@ checksum = "27b02d87554356db9e9a873add8782d4ea6e3e58ea071a9adb9a2e8ddb884a8b"
 
 [[package]]
 name = "ndk-sys"
+version = "0.5.0+25.2.9519653"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8c196769dd60fd4f363e11d948139556a344e79d451aeb2fa2fd040738ef7691"
+dependencies = [
+ "jni-sys 0.3.1",
+]
+
+[[package]]
+name = "ndk-sys"
 version = "0.6.0+11769913"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee6cda3051665f1fb8d9e08fc35c96d5a244fb1be711a03b71118828afc9a873"
 dependencies = [
  "jni-sys 0.3.1",
+]
+
+[[package]]
+name = "nix"
+version = "0.31.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cf20d2fde8ff38632c426f1165ed7436270b44f199fc55284c38276f9db47c3d"
+dependencies = [
+ "bitflags 2.13.2",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
 ]
 
 [[package]]
@@ -1663,6 +1860,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "objc2-io-kit"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "33fafba39597d6dc1fb709123dfa8289d39406734be322956a69f0931c73bb15"
+dependencies = [
+ "bitflags 2.13.2",
+ "libc",
+ "objc2-core-foundation",
+]
+
+[[package]]
 name = "objc2-link-presentation"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1792,6 +2000,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "36820e9051aca1014ddc75770aab4d68bc1e9e632f0f5627c4086bc216fb583b"
 dependencies = [
  "ttf-parser",
+]
+
+[[package]]
+name = "paranoid-android"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "101795d63d371b43e38d6e7254677657be82f17022f7f7893c268f33ac0caadc"
+dependencies = [
+ "lazy_static",
+ "ndk-sys 0.5.0+25.2.9519653",
+ "sharded-slab",
+ "smallvec",
+ "tracing-core",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -2062,8 +2284,10 @@ name = "renderer"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bp_shader",
  "bytemuck",
  "glam",
+ "naga",
  "pollster",
  "tracing",
  "wgpu",
@@ -2579,16 +2803,24 @@ dependencies = [
  "anyhow",
  "assets",
  "attrib_sys",
+ "bp_ai",
  "bp_deform",
+ "bp_events",
  "bp_ice",
  "bp_model",
  "bp_texture",
+ "bp_traffic",
  "bp_vehicle",
+ "bp_world",
  "bundle",
  "clap",
  "collision_bp",
+ "glam",
  "platform",
  "png",
+ "serde",
+ "serde_json",
+ "tracing",
 ]
 
 [[package]]
@@ -2702,10 +2934,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "06abde3611657adf66d383f00b093d7faecc7fa57071cce2578660c9f1010821"
 
 [[package]]
+name = "uuid"
+version = "1.27.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "97277d36b9c3ace13e58fa6e753f8b0bbbf302a18dd193240d70f9e29681059a"
+dependencies = [
+ "js-sys",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "valuable"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
+
+[[package]]
+name = "vec_map"
+version = "0.8.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f1bddf1187be692e79c5ffeab891132dfb0f236ed36a43c7ed39f1165ee20191"
 
 [[package]]
 name = "vehicle_sim"
@@ -2726,23 +2974,41 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "assets",
+ "bp_ai",
  "bp_camera",
  "bp_deform",
+ "bp_events",
  "bp_ice",
+ "bp_lion",
  "bp_material",
  "bp_model",
+ "bp_pfx",
+ "bp_police",
+ "bp_runtime",
+ "bp_shader",
+ "bp_spark",
  "bp_texture",
+ "bp_traffic",
  "bp_vehicle",
  "bp_world",
  "bundle",
  "clap",
  "collision_bp",
+ "crc32fast",
+ "flate2",
+ "gilrs",
  "glam",
+ "libc",
+ "paranoid-android",
  "platform",
  "png",
  "renderer",
  "rodio",
+ "serde_json",
+ "sha2",
  "tracing",
+ "tracing-appender",
+ "tracing-subscriber",
  "vehicle_sim",
  "winit",
 ]
@@ -3067,7 +3333,7 @@ dependencies = [
  "log",
  "metal",
  "naga",
- "ndk-sys",
+ "ndk-sys 0.6.0+11769913",
  "objc",
  "ordered-float",
  "parking_lot",

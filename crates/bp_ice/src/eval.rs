@@ -47,6 +47,10 @@ impl Sample {
     pub fn i(&self, element: usize) -> i32 {
         self.vals[element] as i32
     }
+    /// Overwrites one element (for tools and tests that build a sample by hand).
+    pub fn set(&mut self, element: usize, value: f32) {
+        self.vals[element] = value;
+    }
 }
 
 fn round_half_up(v: f32) -> f32 {

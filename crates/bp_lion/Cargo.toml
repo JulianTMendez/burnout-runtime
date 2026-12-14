@@ -1,0 +1,8 @@
+[package]
+name = "bp_lion"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+glam.workspace = true
+thiserror.workspace = true

@@ -25,6 +25,11 @@ fn main() -> Result<()> {
         let id = u64::from_str_radix(s.trim_start_matches("0x"), 16)?;
         let t = inst.load(id, None)?;
         let h = TextureHeader::parse(&t.main)?;
+        if std::env::var_os("BP_TEX_RAW").is_some() {
+            let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+            println!("header {}", hex(&t.main[..t.main.len().min(48)]));
+            println!("first blocks {}", hex(&t.gfx[..t.gfx.len().min(96)]));
+        }
         let rgba = h.decode_mip0(&t.gfx)?;
         let n = rgba.len() as u64 / 4;
         let avg: Vec<u64> = (0..4).map(|c| rgba.chunks_exact(4).map(|p| p[c] as u64).sum::<u64>() / n.max(1)).collect();

@@ -27,6 +27,19 @@ const START_REVERSING_GASBRAKE: f32 = 0.1;
 const DOWNSHIFT_FACTOR: f32 = 50.0;
 pub const HIGHEST_GEAR: usize = 5;
 
+/// flt_8208F834 (0.25): the car must have stood still this long (`freezing::FreezeState::time_standing_still`)
+/// before the gear FSM may enter reverse (VehiclePhysics.cpp:6920, `KF_TIME_STANDING_STILL_TO_ALLOW_REVERSE`).
+pub const TIME_STANDING_STILL_TO_ALLOW_REVERSE: f32 = 0.25;
+/// flt_82020A84 (-0.2): a car already rolling backwards faster than this (mph) may enter reverse at once.
+pub const ROLLING_BACKWARDS_MPH_TO_ALLOW_REVERSE: f32 = -0.2;
+
+/// `lbAllowReverseDrive` as `ApplyEngineForces` computes it (VehiclePhysics.cpp:6920-6923):
+/// `TimeStandingStill > 0.25 || mfSpeedMPH.x < -0.2`. It is handed to `Engine::update`, which only
+/// honours it from first gear.
+pub fn allow_reverse_drive(time_standing_still: f32, speed_mph: f32) -> bool {
+    time_standing_still > TIME_STANDING_STILL_TO_ALLOW_REVERSE || speed_mph < ROLLING_BACKWARDS_MPH_TO_ALLOW_REVERSE
+}
+
 #[derive(Debug, Clone)]
 pub struct EngineAttribs {
     pub gear_ratios: [f32; 6],
@@ -45,29 +58,35 @@ pub struct EngineAttribs {
 
 impl EngineAttribs {
     /// Quadratic Bezier through A = MaxTorque * lowEnd, B = 2 MaxTorque - lowEnd / 2, C = 0.
+    /// Not clamped: `InterpedParam3::GetInterped` (InterpedParam3.h, de Casteljau pair) and
+    /// `Engine::Update` (Engine.cpp, `lfCurveT`) do not clamp t either.
+    /// Form proven by VehicleAttribs.cpp `InitializeFromAttribs` (torque curve Prepare, ~l.474-483).
     pub fn torque_curve(&self, t: f32) -> f32 {
         let a = self.max_torque * self.low_end_torque_factor;
         let b = self.max_torque * 2.0 - self.low_end_torque_factor * 0.5;
-        let t = t.clamp(0.0, 1.0);
         let u = 1.0 - t;
         u * u * a + 2.0 * u * t * b
     }
 
-    /// CARBB1GT-like values for tests.
+    /// The console's `EngineAttribs::Construct` defaults (VehicleAttribs.cpp:278-331, the
+    /// `KF_DEFAULT_*` block at ~l.60-100), used only when no handling record is available. Every
+    /// value is read from the X360 image (see the comment block there). The torque-curve domain
+    /// (37, 740, 0) is the default Prepare, which is MaxTorque 370 * lowEnd 0.1 and 2 * 370.
+    /// Gear 0 is reverse. Idle is 1000 rpm and the rev limit is `max_rpm` (8000 by default).
     pub fn placeholder() -> Self {
         EngineAttribs {
-            gear_ratios: [-1.4, 3.21, 1.93, 1.3, 1.0, 0.75],
-            gear_up_rpm: [6000.0; 6],
-            torque_scales: [1.0, 3.0, 1.0, 1.0, 1.0, 1.0],
-            transmission_efficiency: 0.5,
+            gear_ratios: [-2.5, 3.20999998, 1.92999995, 1.29999995, 1.0, 0.75],
+            gear_up_rpm: [6000.0, 7000.0, 5853.0, 5945.0, 6000.0, 6000.0],
+            torque_scales: [1.6, 1.0, 1.0, 1.0, 1.0, 1.0],
+            transmission_efficiency: 1.0,
             torque_fall_off_rpm: 4400.0,
-            max_torque: 400.0,
-            max_rpm: 7000.0,
+            max_torque: 370.0,
+            max_rpm: 8000.0,
             gear_change_time: 0.0,
             fly_wheel_inertia: 0.2,
-            fly_wheel_friction: 250.0,
-            low_end_torque_factor: 0.5,
-            differential: 2.9,
+            fly_wheel_friction: 500.0,
+            low_end_torque_factor: 0.1,
+            differential: 4.11000013,
         }
     }
 }
@@ -274,8 +293,9 @@ mod tests {
     #[test]
     fn torque_curve_has_the_documented_shape() {
         let a = EngineAttribs::placeholder();
-        // starts at MaxTorque * lowEnd, peaks near the fall-off rpm region, ends at zero at t = 1
-        assert!((a.torque_curve(0.0) - 200.0).abs() < 1e-3);
+        // starts at MaxTorque * lowEnd (370 * 0.1 = 37 with the console defaults), peaks near the
+        // fall-off rpm region, ends at zero at t = 1
+        assert!((a.torque_curve(0.0) - 37.0).abs() < 1e-3);
         assert!(a.torque_curve(0.5) > a.torque_curve(0.0));
         assert!(a.torque_curve(1.0).abs() < 1e-3);
     }
@@ -285,7 +305,7 @@ mod tests {
         let e = Engine::new(EngineAttribs::placeholder());
         assert_eq!(e.compute_gear(-1.0), 0); // reverse
         assert_eq!(e.compute_gear(0.0), 1);
-        // wheel omega giving ~7000 rpm in fifth: 7000 / (0.75 * 2.9 * 9.549) = 337 rad/s
+        // wheel omega giving ~8000 rpm in fifth: 8000 / (0.75 * 4.11 * 9.549) = 273 rad/s; 337 is past it
         assert_eq!(e.compute_gear(337.0), 5);
     }
 
@@ -304,8 +324,16 @@ mod tests {
         }
         eprintln!("gear sequence {gears:?}, rpm {:.0}, drive {:.0}", e.rpm, e.drive);
         assert!(gears.contains(&1) && gears.len() >= 2, "never shifted: {gears:?}");
-        assert!(e.rpm <= 7000.0 * 1.001 + 1.0);
+        assert!(e.rpm <= 8000.0 * 1.001 + 1.0);
         assert!(e.drive > 0.0);
+    }
+
+    #[test]
+    fn reverse_gate_waits_a_quarter_second_of_standing_still_unless_rolling_back() {
+        assert!(!allow_reverse_drive(0.25, 0.0), "exactly 0.25 s is not yet over the threshold");
+        assert!(allow_reverse_drive(0.26, 0.0));
+        assert!(!allow_reverse_drive(0.0, -0.1));
+        assert!(allow_reverse_drive(0.0, -0.3), "rolling back faster than 0.2 mph is enough");
     }
 
     #[test]
@@ -327,6 +355,6 @@ mod tests {
         for _ in 0..600 {
             e.update(input(1.0, 0.0, 20.0));
         }
-        assert!(e.fly_wheel <= 7000.0 * RPM_TO_RAD_PER_SEC + 1e-3);
+        assert!(e.fly_wheel <= 8000.0 * RPM_TO_RAD_PER_SEC + 1e-3);
     }
 }

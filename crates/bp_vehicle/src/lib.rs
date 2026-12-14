@@ -2,6 +2,7 @@
 //! selection and placement, and per-vehicle handling records. Evidence:
 //! research/formats/vehicle.md and research/formats/attribsys.md.
 
+pub mod car_boost;
 pub mod schema;
 
 /// Decode a 64-bit vehicle id. STRONG: 450/450 vehicle-list ids decode to the
@@ -54,6 +55,33 @@ pub fn parse_vehicle_list(main: &[u8]) -> Vec<VehicleEntry> {
         .collect()
 }
 
+/// One body-paint choice: the paint colour and the pearlescent colour the paint shifts to at glancing angles.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CarColour {
+    pub paint: [f32; 3],
+    pub pearl: [f32; 3],
+}
+
+/// The `PlayerCarColours` resource (type 0x1001E, in `VEHICLELIST.BUNDLE`): four palettes of three words
+/// each (offset of the paint colours, offset of the pearl colours, colour count), the colours being RGBA
+/// f32. Palette 0 colour 0 is the default red.
+pub fn parse_car_colours(main: &[u8]) -> Option<Vec<Vec<CarColour>>> {
+    let word = |o: usize| main.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize);
+    let rgb = |o: usize| -> Option<[f32; 3]> {
+        let f = |k: usize| main.get(o + 4 * k..o + 4 * k + 4).map(|b| f32::from_le_bytes(b.try_into().unwrap()));
+        Some([f(0)?, f(1)?, f(2)?])
+    };
+    (0..4)
+        .map(|p| {
+            let (paint, pearl, n) = (word(12 * p)?, word(12 * p + 4)?, word(12 * p + 8)?);
+            if n > 64 {
+                return None;
+            }
+            (0..n).map(|c| Some(CarColour { paint: rgb(paint + 16 * c)?, pearl: rgb(pearl + 16 * c)? })).collect()
+        })
+        .collect()
+}
+
 /// "6spoke_02_20_650B" -> "WHE_6220650_GR.BNDL": spoke count, design number
 /// (leading zero dropped), diameter, width; a trailing letter variant is ignored.
 /// Confirmed by existence for the wheels checked (6spoke_02_20_650B, 70Spoke_01_18_650).
@@ -71,6 +99,30 @@ pub fn wheel_file_name(wheel: &str) -> Option<String> {
         return None;
     }
     Some(format!("WHE_{spokes}{design}{diameter}{width}_GR.BNDL"))
+}
+
+/// Every file name a wheel string can map to: the install keeps the design number's leading zero
+/// for some wheels (`5spoke_02_20_650` -> `WHE_50220650`) and drops it for others
+/// (`6spoke_02_20_650` -> `WHE_6220650`), so the caller tries each against the install.
+pub fn wheel_file_candidates(wheel: &str) -> Vec<String> {
+    let lower = wheel.to_ascii_lowercase();
+    let parts: Vec<&str> = lower.split('_').collect();
+    if parts.len() != 4 {
+        return Vec::new();
+    }
+    let spokes: String = parts[0].chars().take_while(|c| c.is_ascii_digit()).collect();
+    let diameter: String = parts[2].chars().take_while(|c| c.is_ascii_digit()).collect();
+    let width: String = parts[3].chars().take_while(|c| c.is_ascii_digit()).collect();
+    let Ok(design) = parts[1].parse::<u32>() else { return Vec::new() };
+    if spokes.is_empty() || diameter.is_empty() || width.is_empty() || !parts[0].ends_with("spoke") {
+        return Vec::new();
+    }
+    let mut names = vec![
+        format!("WHE_{spokes}{design}{diameter}{width}_GR.BNDL"),
+        format!("WHE_{spokes}{design:02}{diameter}{width}_GR.BNDL"),
+    ];
+    names.dedup();
+    names
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -103,6 +155,14 @@ pub fn wheel_placements(at_main: &[u8]) -> Option<[WheelPlacement; 4]> {
     let layout = pos(0)[0] < 0.0 && pos(1)[0] > 0.0 && pos(2)[0] < 0.0 && pos(3)[0] > 0.0 && pos(0)[2] > pos(2)[2];
     let sizes = out.iter().all(|w| w.scale.iter().all(|s| (0.05..2.0).contains(s)));
     (layout && sizes).then_some(out)
+}
+
+/// WheelGraphicsSpec (0x1000A): version 1, rim import at +4, optional caliper import at +8.
+/// Resolve import slots rather than resource-table order (which is sorted by resource id).
+pub fn wheel_graphics_models(main: &[u8], imports: &[(u64, u32)]) -> Option<(u64, Option<u64>)> {
+    if u32::from_le_bytes(main.get(..4)?.try_into().ok()?) != 1 { return None; }
+    let at = |offset| imports.iter().find(|(_, o)| *o == offset).map(|(id, _)| *id);
+    Some((at(4)?, at(8)))
 }
 
 // ---------------------------------------------------------------- handling (AttribSys)
@@ -417,10 +477,18 @@ impl Handling {
             drift_sideways_damping: d("DriftSidewaysDamping")?,
             drift_angular_damping: d("DriftAngularDamping")?,
             max_drift_angle: d("DriftMaxAngle")?,
+            // The hash-confirmed names below are misleading for these three lanes; the shipped code
+            // reads them under the roles given here (checked against VehicleAttribs.cpp:1087/1092/852).
+            // Counter-steer torque scale is the 0x74 word (named ForcedDriftStartSlip); used at
+            // VehiclePhysics.cpp:3948-3949.
             counter_steer_torque_scale: d("ForcedDriftStartSlip")?,
             initial_drift_push_time: d("InitialDriftPushTime")?,
+            // Max power-slide factor is the 0x58 word (named InitialDriftPushDynamicInc); used at
+            // VehiclePhysics.cpp:4036-4037.
             max_power_slide_factor: d("InitialDriftPushDynamicInc")?,
             yaw_torque_curve: c,
+            // AS SHIPPED the gas-let-off torque kick is the BASE record word at 0x20 (schema name
+            // CoMOffset.x); VehicleAttribs.cpp:851-852 streams it into the drift lane. Not a drift field.
             torque_kick_from_gas_let_off: self.base.at_offset(0x20)?,
             max_speed: b("MaxSpeed")?,
             low_speed_driving_speed: b("LowSpeedDrivingSpeed")?,
@@ -528,6 +596,27 @@ pub fn parse_handling(vault_main: &[u8]) -> Option<Handling> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn car_colours_parse() {
+        let mut b = vec![0u8; 0x80];
+        // palette 0: 2 colours, paint at 0x40, pearl at 0x60
+        for (i, v) in [0x40u32, 0x60, 2].iter().enumerate() {
+            b[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        for (i, v) in [0.75f32, 0.0, 0.0, 1.0, 0.1, 0.2, 0.3, 1.0].iter().enumerate() {
+            b[0x40 + 4 * i..0x40 + 4 * i + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        for (i, v) in [0.5f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0].iter().enumerate() {
+            b[0x60 + 4 * i..0x60 + 4 * i + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        // palettes 1-3 are empty
+        let c = parse_car_colours(&b).unwrap();
+        assert_eq!(c.len(), 4);
+        assert_eq!(c[0][0], CarColour { paint: [0.75, 0.0, 0.0], pearl: [0.5, 0.0, 0.0] });
+        assert_eq!(c[0][1].paint, [0.1, 0.2, 0.3]);
+        assert!(c[1].is_empty());
+    }
+
     use super::*;
 
     #[test]
@@ -616,4 +705,202 @@ mod tests {
         let e = Record::new(schema::ENGINE, &vec![0u8; schema::ENGINE_SIZE]);
         assert!(e.get("GearRatios1").is_none() && e.vec3("GearRatios1").is_some());
     }
+}
+
+/// The 34 boost tuning values of a `boostparamsasset` collection (BoostBurnout2/3/5 each read their own: the
+/// collection keyed by the hash of "576005", "576011" and "576013"). Offsets are the generated class's.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BoostMeterParams {
+    pub traffic_check: f32,
+    pub trading_paint_earning: f32,
+    pub takedown_earning: f32,
+    pub tailgating_earning: f32,
+    pub stunt_smash_earning: f32,
+    pub stunt_jump_earning: f32,
+    pub stunt_billboard_earning: f32,
+    pub speed_for_min_earning: f32,
+    pub speed_for_max_earning: f32,
+    pub slam_earning: f32,
+    pub shunt_earning: f32,
+    pub rubbing_earning: f32,
+    pub on_wrecked: f32,
+    pub on_coming: f32,
+    pub nudge_earning: f32,
+    pub near_miss_boost_earning: f32,
+    pub max_speed_boost_modifier: f32,
+    pub handbrake_360_earning: f32,
+    pub handbrake_180_earning: f32,
+    pub grinding_earning: f32,
+    pub fakie_landing: f32,
+    pub drift_earning: f32,
+    pub crash_escape_boost_earning: f32,
+    pub combo_modifier: f32,
+    pub clean_landing: f32,
+    pub burn_rate_boost: f32,
+    pub boost_spin_increase: f32,
+    pub boost_slam_strength: f32,
+    pub boost_chain_min: f32,
+    pub boost_chain_bonus: f32,
+    pub being_slammed: f32,
+    pub barrel_roll_earning: f32,
+    pub air_spin_earning: f32,
+    pub air_earning: f32,
+}
+
+/// Class key of `boostparamsasset`.
+pub const CLASS_BOOST_PARAMS: u64 = 0xDA21_657C_4894_3FAC;
+
+/// Read the boost tuning collection with `collection_key` from a vault (the game ships three in `WORLDVAULT.BIN`).
+pub fn parse_boost_meter_params(vault_main: &[u8], collection_key: u64) -> Option<BoostMeterParams> {
+    let v = attrib_sys::Vault::parse(vault_main).ok()?;
+    let c = v.find(collection_key).filter(|c| c.class == CLASS_BOOST_PARAMS)?;
+    let d = v.layout(c, 0x88)?;
+    let f = |o: usize| d.get(o..o + 4).map(|b| f32::from_le_bytes(b.try_into().unwrap()));
+    let int = |o: usize| d.get(o..o + 4).map(|b| i32::from_le_bytes(b.try_into().unwrap()) as f32);
+    Some(BoostMeterParams {
+        traffic_check: f(0x00)?,
+        trading_paint_earning: f(0x04)?,
+        takedown_earning: f(0x08)?,
+        tailgating_earning: f(0x0C)?,
+        stunt_smash_earning: f(0x10)?,
+        stunt_jump_earning: f(0x14)?,
+        stunt_billboard_earning: f(0x18)?,
+        speed_for_min_earning: int(0x1C)?,
+        speed_for_max_earning: int(0x20)?,
+        slam_earning: f(0x24)?,
+        shunt_earning: f(0x28)?,
+        rubbing_earning: f(0x2C)?,
+        on_wrecked: f(0x30)?,
+        on_coming: f(0x34)?,
+        nudge_earning: f(0x38)?,
+        near_miss_boost_earning: f(0x3C)?,
+        max_speed_boost_modifier: f(0x40)?,
+        handbrake_360_earning: f(0x44)?,
+        handbrake_180_earning: f(0x48)?,
+        grinding_earning: f(0x4C)?,
+        fakie_landing: f(0x50)?,
+        drift_earning: f(0x54)?,
+        crash_escape_boost_earning: f(0x58)?,
+        combo_modifier: f(0x5C)?,
+        clean_landing: f(0x60)?,
+        burn_rate_boost: f(0x64)?,
+        boost_spin_increase: f(0x68)?,
+        boost_slam_strength: f(0x6C)?,
+        boost_chain_min: f(0x70)?,
+        boost_chain_bonus: f(0x74)?,
+        being_slammed: f(0x78)?,
+        barrel_roll_earning: f(0x7C)?,
+        air_spin_earning: f(0x80)?,
+        air_earning: f(0x84)?,
+    })
+}
+
+/// One of a surface's two tyre-smoke layers (`visualfxsurface` +0x20.. and +0x34..): the skid factor it starts at, the
+/// simple-particle array it throws, how many puffs a metre, and the backward and spin scales.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct SmokeLayerFx {
+    pub enabled: bool,
+    pub skid_start: f32,
+    pub particle_type: u32,
+    pub per_metre: f32,
+    pub backward: f32,
+    pub angular_scale: f32,
+}
+
+/// What a surface does to the tyre marks that cross it (`visualfxsurface`): the colour a mark starts and ends with
+/// (RGBA, alpha 1 to 0 over its life), the skid factor needed to leave one, whether marks are laid at all and the mark
+/// type.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SurfaceFx {
+    pub start: [f32; 4],
+    pub end: [f32; 4],
+    pub skid_threshold: f32,
+    pub skid_enabled: bool,
+    pub skid_type: i16,
+    /// Whether crash sparks fly off this surface (`visualfxsurface` +0x4F).
+    pub sparks_enabled: bool,
+    /// How much a scraping car grinds sparks off it (+0x50); 0 for none.
+    pub grinding_scale: f32,
+    /// How many sparks a landing or hit throws (+0x54).
+    pub spark_scale: f32,
+    /// The two tyre-smoke layers (enabled by +0x4C and +0x4D).
+    pub smoke: [SmokeLayerFx; 2],
+}
+
+/// Class key of `surfacelist` (the list a collision tag's surface id indexes) and of its `Surfaces` attribute.
+pub mod surface_physics;
+
+pub const CLASS_SURFACE_LIST: u64 = 0x42C2_5F49_85B5_C4F4;
+pub const SURFACES_ATTRIBUTE: u64 = 0x0ADC_E56E_F3DA_7F1F;
+
+/// The mark settings of every surface id of the game's surface list (`SURFACELIST.BIN`): the list names a surface
+/// collection per id, each of which refers to a `visualfxsurface` collection (at +0x10 of its layout: class, key).
+/// `None` for an id whose records are missing.
+pub fn parse_surface_fx(vault_main: &[u8]) -> Vec<Option<SurfaceFx>> {
+    let Ok(v) = attrib_sys::Vault::parse(vault_main) else { return Vec::new() };
+    let Some(list) = v.find_class(CLASS_SURFACE_LIST) else { return Vec::new() };
+    let Some(e) = list.entries.iter().find(|e| e.key == SURFACES_ATTRIBUTE) else { return Vec::new() };
+    let Some(at) = e.bin.map(|b| b as usize) else { return Vec::new() };
+    let Some(head) = v.bin(at, 8) else { return Vec::new() };
+    let count = u16::from_le_bytes([head[2], head[3]]) as usize;
+    let size = u32::from_le_bytes(head[4..8].try_into().unwrap()) as usize;
+    if size < 16 {
+        return Vec::new();
+    }
+    let f = |d: &[u8], o: usize| f32::from_le_bytes(d[o..o + 4].try_into().unwrap());
+    (0..count)
+        .map(|i| {
+            let r = v.bin(at + 8 + i * size, 16)?;
+            let surface = v.find(u64::from_le_bytes(r[8..16].try_into().ok()?))?;
+            let layout = v.layout(surface, 0x20)?;
+            let vfx = v.find(u64::from_le_bytes(layout[0x18..0x20].try_into().ok()?))?;
+            let d = v.layout(vfx, 0x60)?;
+            Some(SurfaceFx {
+                start: [f(d, 0), f(d, 4), f(d, 8), f(d, 12)],
+                end: [f(d, 16), f(d, 20), f(d, 24), f(d, 28)],
+                skid_threshold: f(d, 0x48),
+                skid_enabled: d[0x4E] != 0,
+                skid_type: i16::from_le_bytes([d[0x58], d[0x59]]),
+                sparks_enabled: d[0x4F] != 0,
+                grinding_scale: f(d, 0x50),
+                spark_scale: f(d, 0x54),
+                smoke: [
+                    SmokeLayerFx { enabled: d[0x4C] != 0, skid_start: f(d, 0x20), particle_type: u32::from_le_bytes(d[0x24..0x28].try_into().unwrap()), per_metre: f(d, 0x28), backward: f(d, 0x2C), angular_scale: f(d, 0x30) },
+                    SmokeLayerFx { enabled: d[0x4D] != 0, skid_start: f(d, 0x34), particle_type: u32::from_le_bytes(d[0x38..0x3C].try_into().unwrap()), per_metre: f(d, 0x3C), backward: f(d, 0x40), angular_scale: f(d, 0x44) },
+                ],
+            })
+        })
+        .collect()
+}
+
+
+#[cfg(test)]
+mod wheel_graphics_tests {
+    use super::*;
+    #[test]
+    fn model_import_slots_choose_the_rim_and_optional_caliper_not_resource_id_order() {
+        let main = [1u8, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0];
+        assert_eq!(wheel_graphics_models(&main, &[(0x10, 8), (0x20, 4)]), Some((0x20, Some(0x10))));
+        assert_eq!(wheel_graphics_models(&main, &[(0x20, 4)]), Some((0x20, None)));
+        assert_eq!(wheel_graphics_models(&main, &[(0x10, 8)]), None);
+        assert_eq!(wheel_graphics_models(&[], &[(0x20, 4)]), None);
+    }
+}
+
+#[derive(Clone,Copy,Debug)]
+pub struct SurfaceAudio {pub road_loop:i16,pub volume:f32,pub envelope:f32,pub decay:f32,pub attack:f32}
+/// PC serialized surface AudioSurface RefSpec at0x70, key at0x78 (checked installed data).
+pub fn parse_surface_audio(data:&[u8])->Vec<Option<SurfaceAudio>>{
+    let Ok(v)=attrib_sys::Vault::parse(data)else{return Vec::new()};
+    let Some(list)=v.find_class(CLASS_SURFACE_LIST)else{return Vec::new()};
+    let Some(entry)=list.entries.iter().find(|e|e.key==SURFACES_ATTRIBUTE)else{return Vec::new()};
+    let Some(at)=entry.bin.map(|i|i as usize)else{return Vec::new()};let Some(head)=v.bin(at,8)else{return Vec::new()};
+    let count=u16::from_le_bytes([head[2],head[3]])as usize;let size=u32::from_le_bytes(head[4..8].try_into().unwrap())as usize;
+    if size<16||count>256{return Vec::new()};
+    (0..count).map(|i|{let reference=v.bin(at+8+i*size,16)?;let surface=v.find(u64::from_le_bytes(reference[8..16].try_into().ok()?))?;
+        let layout=v.layout(surface,0x80)?;let audio=v.find(u64::from_le_bytes(layout[0x78..0x80].try_into().ok()?))?;
+        if audio.class!=0x64F8A2D1237050D1{return None;}let layout=v.layout(audio,32)?;
+        let f=|at|f32::from_le_bytes(layout[at..at+4].try_into().unwrap());
+        Some(SurfaceAudio{road_loop:i16::from_le_bytes(layout[30..32].try_into().ok()?),volume:f(0),envelope:f(8),decay:f(12),attack:f(16)})
+    }).collect()
 }
